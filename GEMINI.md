@@ -52,3 +52,8 @@ Implement modular probes that execute asynchronously and record phase-by-phase l
 
 ## 7. Detailed Specifications (`docs/`)
 For token-efficient implementation details (Rust/`musl` stack, `DiagnosticReport` schema, probe rules, CLI/`prowler.toml`, `ratatui` TUI, and Docker/testing), start at `docs/README.md` and load **only** the frontmatter-tagged spec docs relevant to your task.
+
+## 8. Branching & Pull Request Workflow
+- Use trunk-based short-lived branches directly off `main` — do **not** use a `develop` branch.
+- Name branches with a conventional prefix: `feat/<name>`, `bug/<name>`, `chore/<name>`, `docs/<name>`, `refactor/<name>`, or `release/<version>`.
+- Never commit or push directly to `main`; open a Pull Request targeting `main` and wait for CI (`verify`) and user review/merge.

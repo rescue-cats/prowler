@@ -17,40 +17,30 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS cacher-dev
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 COPY --from=planner /app/recipe.json recipe.json
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo chef cook --all-targets --locked --recipe-path recipe.json && \
+RUN cargo chef cook --all-targets --locked --recipe-path recipe.json && \
     cargo chef cook --clippy --all-targets --locked --recipe-path recipe.json
 
 # Pre-compile static musl release dependencies as a cacheable Docker layer
 FROM chef AS cacher
 ENV RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-fuse-ld=lld"
 COPY --from=planner /app/recipe.json recipe.json
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo chef cook --release --locked --target x86_64-unknown-linux-musl --recipe-path recipe.json
+RUN cargo chef cook --release --locked --target x86_64-unknown-linux-musl --recipe-path recipe.json
 
 FROM cacher-dev AS lint
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo fmt --all -- --check && \
+RUN cargo fmt --all -- --check && \
     cargo clippy --locked --workspace --all-targets -- -D warnings
 
 FROM cacher-dev AS test
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo test --locked --workspace
+RUN cargo test --locked --workspace
 
 FROM cacher AS builder
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    cargo build --release --locked --target x86_64-unknown-linux-musl --bin prowler && \
+RUN cargo build --release --locked --target x86_64-unknown-linux-musl --bin prowler && \
     strip /app/target/x86_64-unknown-linux-musl/release/prowler && \
     printf 'nonroot:x:65532:65532:nonroot:/:/sbin/nologin\n' > /tmp/passwd
 
