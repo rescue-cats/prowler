@@ -1,0 +1,744 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RData, RecordType};
+use hickory_resolver::system_conf::read_system_conf;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::timeout;
+
+use crate::report::{
+    DnsRecord, DnsReport, ProbeError, ProbeResult, ResolverDrift, ResolverResult, SoaSerialResult,
+    ZoneHealthReport,
+};
+
+const RECORD_TYPES: [RecordType; 7] = [
+    RecordType::A,
+    RecordType::AAAA,
+    RecordType::CNAME,
+    RecordType::NS,
+    RecordType::MX,
+    RecordType::TXT,
+    RecordType::CAA,
+];
+
+const PUBLIC_RESOLVERS: [(&str, &str); 3] = [
+    ("1.1.1.1", "1.1.1.1:53"),
+    ("8.8.8.8", "8.8.8.8:53"),
+    ("9.9.9.9", "9.9.9.9:53"),
+];
+
+#[derive(Debug, Clone)]
+pub struct DnsProbeConfig {
+    pub timeout: Duration,
+    pub include_public_dns: bool,
+    pub custom_resolvers: Option<Vec<(String, SocketAddr)>>,
+}
+
+pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsReport> {
+    let started = Instant::now();
+
+    if IpAddr::from_str(host).is_ok() {
+        return ProbeResult::skipped();
+    }
+
+    let query_name = match Name::from_ascii(host) {
+        Ok(mut n) => {
+            n.set_fqdn(true);
+            n
+        }
+        Err(err) => {
+            return ProbeResult::error(
+                started.elapsed().as_micros() as u64,
+                "invalid_hostname",
+                err.to_string(),
+            );
+        }
+    };
+
+    let mut targets: Vec<(String, SocketAddr, bool)> = Vec::new();
+    let mut auth_zone: Option<(Name, Vec<(String, SocketAddr)>)> = None;
+
+    if let Some(custom) = &cfg.custom_resolvers {
+        for (name, addr) in custom {
+            targets.push((name.clone(), *addr, true));
+        }
+    } else {
+        if let Some(sys_addr) = system_resolver_addr() {
+            targets.push(("system".to_string(), sys_addr, true));
+        }
+
+        if cfg.include_public_dns {
+            for (name, addr_str) in PUBLIC_RESOLVERS {
+                if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+                    targets.push((name.to_string(), addr, true));
+                }
+            }
+        }
+
+        if let Some((apex, ns_list)) = discover_authoritative_zone(&query_name, cfg.timeout).await {
+            if let Some((auth_name, auth_addr)) = ns_list.first() {
+                targets.push((format!("authoritative:{auth_name}"), *auth_addr, false));
+            }
+            auth_zone = Some((apex, ns_list));
+        }
+    }
+
+    if targets.is_empty() {
+        return ProbeResult::error(
+            started.elapsed().as_micros() as u64,
+            "no_resolvers",
+            "no DNS resolvers available",
+        );
+    }
+
+    let mut handles = Vec::with_capacity(targets.len());
+    for (name, addr, rd) in targets {
+        let qname = query_name.clone();
+        let per_timeout = cfg.timeout;
+        handles.push(tokio::spawn(async move {
+            query_resolver_all_types(&name, addr, &qname, rd, per_timeout).await
+        }));
+    }
+
+    // Run SOA serial sync + _dmarc lookup in parallel with standard DNS queries
+    let zone_fut = async {
+        if let Some((apex, ns_list)) = auth_zone {
+            Some(collect_zone_health(&apex, &ns_list, cfg.timeout).await)
+        } else {
+            None
+        }
+    };
+
+    let (resolvers, mut zone_health) = tokio::join!(
+        async {
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(res) = handle.await {
+                    out.push(res);
+                }
+            }
+            out
+        },
+        zone_fut
+    );
+
+    if let Some(zh) = &mut zone_health {
+        zh.spf_records = extract_spf_records(&resolvers);
+    }
+
+    let drift = compute_resolver_drift(&resolvers);
+    let has_drift = !drift.is_empty();
+    let any_ok = resolvers.iter().any(|r| r.error.is_none());
+    let elapsed_us = started.elapsed().as_micros() as u64;
+
+    if !any_ok {
+        let msg = resolvers
+            .first()
+            .and_then(|r| r.error.as_ref().map(|e| e.message.clone()))
+            .unwrap_or_else(|| "all DNS resolvers failed".to_string());
+        return ProbeResult::error(elapsed_us, "dns_failed", msg);
+    }
+
+    ProbeResult::ok(
+        elapsed_us,
+        DnsReport {
+            resolvers,
+            drift,
+            has_drift,
+            zone_health,
+        },
+    )
+}
+
+pub fn extract_primary_ips(dns: &ProbeResult<DnsReport>) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    let Some(report) = dns.data.as_ref() else {
+        return (None, None);
+    };
+    let mut v4 = None;
+    let mut v6 = None;
+    for resolver in &report.resolvers {
+        if resolver.error.is_some() {
+            continue;
+        }
+        for rec in &resolver.records {
+            if v4.is_none()
+                && rec.record_type == "A"
+                && let Ok(ip) = Ipv4Addr::from_str(&rec.value)
+            {
+                v4 = Some(ip);
+            }
+            if v6.is_none()
+                && rec.record_type == "AAAA"
+                && let Ok(ip) = Ipv6Addr::from_str(&rec.value)
+            {
+                v6 = Some(ip);
+            }
+        }
+        if v4.is_some() && v6.is_some() {
+            break;
+        }
+    }
+    (v4, v6)
+}
+
+pub fn extract_primary_ip(dns: &ProbeResult<DnsReport>) -> Option<IpAddr> {
+    let (v4, v6) = extract_primary_ips(dns);
+    v4.map(IpAddr::V4).or_else(|| v6.map(IpAddr::V6))
+}
+
+fn system_resolver_addr() -> Option<SocketAddr> {
+    let (cfg, _) = read_system_conf().ok()?;
+    cfg.name_servers().first().map(|ns| ns.socket_addr)
+}
+
+async fn discover_authoritative_zone(
+    name: &Name,
+    per_timeout: Duration,
+) -> Option<(Name, Vec<(String, SocketAddr)>)> {
+    let bootstrap = system_resolver_addr().or_else(|| "1.1.1.1:53".parse::<SocketAddr>().ok())?;
+
+    let mut current = name.clone();
+    let (apex, ns_hosts) = loop {
+        if let Ok(msg) = udp_query(bootstrap, &current, RecordType::NS, true, per_timeout).await {
+            let mut found: Vec<Name> = msg
+                .answers()
+                .iter()
+                .filter_map(|r| match r.data() {
+                    Some(RData::NS(ns)) => Some(ns.0.clone()),
+                    _ => None,
+                })
+                .collect();
+            found.sort();
+            found.dedup();
+            if !found.is_empty() {
+                break (current, found);
+            }
+        }
+        if current.num_labels() <= 2 {
+            return None;
+        }
+        current = current.base_name();
+    };
+
+    let mut handles = Vec::new();
+    for ns_host in ns_hosts.into_iter().take(4) {
+        handles.push(tokio::spawn(async move {
+            let msg = udp_query(bootstrap, &ns_host, RecordType::A, true, per_timeout)
+                .await
+                .ok()?;
+            let ip = msg.answers().iter().find_map(|r| match r.data() {
+                Some(RData::A(a)) => Some(IpAddr::V4(a.0)),
+                _ => None,
+            })?;
+            Some((
+                ns_host.to_ascii().trim_end_matches('.').to_string(),
+                SocketAddr::new(ip, 53),
+            ))
+        }));
+    }
+
+    let mut resolved = Vec::new();
+    for h in handles {
+        if let Ok(Some(pair)) = h.await {
+            resolved.push(pair);
+        }
+    }
+
+    if resolved.is_empty() {
+        None
+    } else {
+        Some((apex, resolved))
+    }
+}
+
+async fn collect_zone_health(
+    apex: &Name,
+    ns_list: &[(String, SocketAddr)],
+    per_timeout: Duration,
+) -> ZoneHealthReport {
+    let apex_str = apex.to_ascii().trim_end_matches('.').to_string();
+    let mut soa_handles = Vec::with_capacity(ns_list.len());
+    for (ns_name, addr) in ns_list {
+        let qname = apex.clone();
+        let ns_name = ns_name.clone();
+        let addr = *addr;
+        soa_handles.push(tokio::spawn(async move {
+            match udp_query(addr, &qname, RecordType::SOA, false, per_timeout).await {
+                Ok(msg) => {
+                    let serial = msg.answers().iter().find_map(|r| match r.data() {
+                        Some(RData::SOA(soa)) => Some(soa.serial()),
+                        _ => None,
+                    });
+                    SoaSerialResult {
+                        nameserver: ns_name,
+                        server_ip: addr.ip().to_string(),
+                        serial,
+                        error: if serial.is_none() {
+                            Some("no SOA record in answer".to_string())
+                        } else {
+                            None
+                        },
+                    }
+                }
+                Err(err) => SoaSerialResult {
+                    nameserver: ns_name,
+                    server_ip: addr.ip().to_string(),
+                    serial: None,
+                    error: Some(err.message),
+                },
+            }
+        }));
+    }
+
+    let dmarc_fut = async {
+        let bootstrap =
+            system_resolver_addr().or_else(|| "1.1.1.1:53".parse::<SocketAddr>().ok())?;
+        let dmarc_name = Name::from_ascii(format!("_dmarc.{apex_str}.")).ok()?;
+        let msg = udp_query(bootstrap, &dmarc_name, RecordType::TXT, true, per_timeout)
+            .await
+            .ok()?;
+        msg.answers().iter().find_map(|r| match r.data() {
+            Some(RData::TXT(txt)) => {
+                let val = txt
+                    .iter()
+                    .map(|b| String::from_utf8_lossy(b))
+                    .collect::<Vec<_>>()
+                    .join("");
+                val.to_ascii_lowercase()
+                    .starts_with("v=dmarc1")
+                    .then_some(val)
+            }
+            _ => None,
+        })
+    };
+
+    let (soa_serials, dmarc_record) = tokio::join!(
+        async {
+            let mut out = Vec::with_capacity(soa_handles.len());
+            for h in soa_handles {
+                if let Ok(res) = h.await {
+                    out.push(res);
+                }
+            }
+            out
+        },
+        dmarc_fut
+    );
+
+    let soa_in_sync = check_soa_in_sync(&soa_serials);
+    let dmarc_policy = dmarc_record.as_deref().and_then(parse_dmarc_policy);
+
+    ZoneHealthReport {
+        zone_apex: Some(apex_str),
+        soa_serials,
+        soa_in_sync,
+        spf_records: Vec::new(),
+        dmarc_record,
+        dmarc_policy,
+    }
+}
+
+pub fn check_soa_in_sync(serials: &[SoaSerialResult]) -> bool {
+    let distinct: BTreeSet<u32> = serials.iter().filter_map(|s| s.serial).collect();
+    distinct.len() <= 1
+}
+
+pub fn parse_dmarc_policy(record: &str) -> Option<String> {
+    for part in record.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("p")
+        {
+            let policy = v.trim().to_ascii_lowercase();
+            if !policy.is_empty() {
+                return Some(policy);
+            }
+        }
+    }
+    None
+}
+
+fn extract_spf_records(resolvers: &[ResolverResult]) -> Vec<String> {
+    let primary = resolvers
+        .iter()
+        .find(|r| r.name == "system" && r.error.is_none())
+        .or_else(|| resolvers.iter().find(|r| r.error.is_none()));
+    let Some(res) = primary else {
+        return Vec::new();
+    };
+    res.records
+        .iter()
+        .filter(|r| {
+            r.record_type == "TXT" && r.value.trim().to_ascii_lowercase().starts_with("v=spf1")
+        })
+        .map(|r| r.value.clone())
+        .collect()
+}
+
+async fn query_resolver_all_types(
+    name: &str,
+    server: SocketAddr,
+    qname: &Name,
+    recursion_desired: bool,
+    per_timeout: Duration,
+) -> ResolverResult {
+    let started = Instant::now();
+    let mut handles = Vec::with_capacity(RECORD_TYPES.len());
+
+    for rtype in RECORD_TYPES {
+        let q = qname.clone();
+        handles.push(tokio::spawn(async move {
+            udp_query(server, &q, rtype, recursion_desired, per_timeout).await
+        }));
+    }
+
+    let mut records = Vec::new();
+    let mut dnssec_ad = false;
+    let mut rcode = String::new();
+    let mut first_error: Option<ProbeError> = None;
+    let mut succeeded = 0usize;
+
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(msg)) => {
+                succeeded += 1;
+                let code_str = format!("{:?}", msg.response_code()).to_ascii_uppercase();
+                if rcode.is_empty() || code_str != "NOERROR" {
+                    rcode = code_str;
+                }
+                if msg.authentic_data() {
+                    dnssec_ad = true;
+                }
+                for ans in msg.answers() {
+                    if matches!(ans.record_type(), RecordType::RRSIG | RecordType::OPT) {
+                        continue;
+                    }
+                    if let Some(rdata) = ans.data() {
+                        records.push(DnsRecord {
+                            record_type: ans.record_type().to_string(),
+                            value: format_rdata(rdata),
+                            ttl: ans.ttl(),
+                        });
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            Err(join_err) => {
+                if first_error.is_none() {
+                    first_error = Some(ProbeError {
+                        code: "task_error".to_string(),
+                        message: join_err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    records.sort_by(|a, b| {
+        a.record_type
+            .cmp(&b.record_type)
+            .then_with(|| a.value.cmp(&b.value))
+    });
+    records.dedup_by(|a, b| a.record_type == b.record_type && a.value == b.value);
+
+    ResolverResult {
+        name: name.to_string(),
+        server_ip: server.ip().to_string(),
+        duration_us: started.elapsed().as_micros() as u64,
+        rcode: if rcode.is_empty() {
+            "ERROR".to_string()
+        } else {
+            rcode
+        },
+        dnssec_ad,
+        records,
+        error: if succeeded == 0 { first_error } else { None },
+    }
+}
+
+async fn udp_query(
+    server: SocketAddr,
+    name: &Name,
+    rtype: RecordType,
+    recursion_desired: bool,
+    per_timeout: Duration,
+) -> Result<Message, ProbeError> {
+    let bind_addr = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+
+    let socket = UdpSocket::bind(bind_addr).await.map_err(|e| ProbeError {
+        code: "socket_bind_failed".to_string(),
+        message: e.to_string(),
+    })?;
+
+    let mut msg = Message::new();
+    let tx_id: u16 = (Instant::now().elapsed().subsec_nanos() as u16) ^ u16::from(rtype);
+    msg.set_id(tx_id)
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Query)
+        .set_recursion_desired(recursion_desired);
+    msg.add_query(Query::query(name.clone(), rtype));
+
+    let mut edns = Edns::new();
+    edns.set_max_payload(4096);
+    edns.set_dnssec_ok(true);
+    msg.set_edns(edns);
+
+    let wire = msg.to_vec().map_err(|e| ProbeError {
+        code: "dns_encode_failed".to_string(),
+        message: e.to_string(),
+    })?;
+
+    let fut = async {
+        socket
+            .send_to(&wire, server)
+            .await
+            .map_err(|e| ProbeError {
+                code: "dns_send_failed".to_string(),
+                message: e.to_string(),
+            })?;
+
+        let mut buf = vec![0u8; 4096];
+        let (len, _) = socket.recv_from(&mut buf).await.map_err(|e| ProbeError {
+            code: "dns_recv_failed".to_string(),
+            message: e.to_string(),
+        })?;
+
+        let resp = Message::from_vec(&buf[..len]).map_err(|e| ProbeError {
+            code: "dns_decode_failed".to_string(),
+            message: e.to_string(),
+        })?;
+
+        if resp.truncated() {
+            return tcp_query(server, &wire, per_timeout).await;
+        }
+
+        Ok(resp)
+    };
+
+    timeout(per_timeout, fut).await.map_err(|_| ProbeError {
+        code: "timeout".to_string(),
+        message: format!("DNS query to {server} timed out"),
+    })?
+}
+
+async fn tcp_query(
+    server: SocketAddr,
+    wire: &[u8],
+    per_timeout: Duration,
+) -> Result<Message, ProbeError> {
+    let fut = async {
+        let mut stream = TcpStream::connect(server).await.map_err(|e| ProbeError {
+            code: "dns_tcp_connect_failed".to_string(),
+            message: e.to_string(),
+        })?;
+
+        let len_prefix = (wire.len() as u16).to_be_bytes();
+        stream
+            .write_all(&len_prefix)
+            .await
+            .map_err(|e| ProbeError {
+                code: "dns_tcp_write_failed".to_string(),
+                message: e.to_string(),
+            })?;
+        stream.write_all(wire).await.map_err(|e| ProbeError {
+            code: "dns_tcp_write_failed".to_string(),
+            message: e.to_string(),
+        })?;
+
+        let mut resp_len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut resp_len_buf)
+            .await
+            .map_err(|e| ProbeError {
+                code: "dns_tcp_read_failed".to_string(),
+                message: e.to_string(),
+            })?;
+        let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+        let mut resp_buf = vec![0u8; resp_len];
+        stream
+            .read_exact(&mut resp_buf)
+            .await
+            .map_err(|e| ProbeError {
+                code: "dns_tcp_read_failed".to_string(),
+                message: e.to_string(),
+            })?;
+
+        Message::from_vec(&resp_buf).map_err(|e| ProbeError {
+            code: "dns_decode_failed".to_string(),
+            message: e.to_string(),
+        })
+    };
+
+    timeout(per_timeout, fut).await.map_err(|_| ProbeError {
+        code: "timeout".to_string(),
+        message: format!("DNS TCP fallback query to {server} timed out"),
+    })?
+}
+
+fn format_rdata(rdata: &RData) -> String {
+    match rdata {
+        RData::CNAME(v) => v.0.to_ascii(),
+        RData::NS(v) => v.0.to_ascii(),
+        RData::MX(mx) => format!("{} {}", mx.preference(), mx.exchange().to_ascii()),
+        RData::TXT(txt) => txt
+            .iter()
+            .map(|b| String::from_utf8_lossy(b))
+            .collect::<Vec<_>>()
+            .join(""),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_record_value(value: &str) -> String {
+    value.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+pub fn compute_resolver_drift(resolvers: &[ResolverResult]) -> Vec<ResolverDrift> {
+    let ok_resolvers: Vec<&ResolverResult> =
+        resolvers.iter().filter(|r| r.error.is_none()).collect();
+    if ok_resolvers.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut all_types: BTreeSet<String> = BTreeSet::new();
+    for res in &ok_resolvers {
+        for rec in &res.records {
+            if rec.record_type.eq_ignore_ascii_case("RRSIG") {
+                continue;
+            }
+            all_types.insert(rec.record_type.clone());
+        }
+    }
+
+    let mut drifts = Vec::new();
+    for rtype in all_types {
+        let mut by_resolver: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut distinct_sets: BTreeSet<Vec<String>> = BTreeSet::new();
+
+        for res in &ok_resolvers {
+            let mut vals: Vec<String> = res
+                .records
+                .iter()
+                .filter(|r| r.record_type == rtype)
+                .map(|r| normalize_record_value(&r.value))
+                .collect();
+            vals.sort();
+            vals.dedup();
+            distinct_sets.insert(vals.clone());
+            by_resolver.insert(res.name.clone(), vals);
+        }
+
+        if distinct_sets.len() > 1 {
+            drifts.push(ResolverDrift {
+                record_type: rtype,
+                differences: by_resolver,
+            });
+        }
+    }
+
+    drifts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver_with(name: &str, records: Vec<(&str, &str)>) -> ResolverResult {
+        ResolverResult {
+            name: name.to_string(),
+            server_ip: "127.0.0.1".to_string(),
+            duration_us: 100,
+            rcode: "NOERROR".to_string(),
+            dnssec_ad: false,
+            records: records
+                .into_iter()
+                .map(|(t, v)| DnsRecord {
+                    record_type: t.to_string(),
+                    value: v.to_string(),
+                    ttl: 300,
+                })
+                .collect(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn no_drift_when_case_or_trailing_dot_differs() {
+        let r1 = resolver_with("system", vec![("CNAME", "CDN.Example.COM.")]);
+        let r2 = resolver_with("1.1.1.1", vec![("CNAME", "cdn.example.com")]);
+        assert!(compute_resolver_drift(&[r1, r2]).is_empty());
+    }
+
+    #[test]
+    fn ignores_rrsig_differences_in_drift() {
+        let r1 = resolver_with(
+            "system",
+            vec![("A", "93.184.216.34"), ("RRSIG", "sig-resolver-1")],
+        );
+        let r2 = resolver_with("1.1.1.1", vec![("A", "93.184.216.34")]);
+        assert!(compute_resolver_drift(&[r1, r2]).is_empty());
+    }
+
+    #[test]
+    fn detects_drift_when_answers_differ() {
+        let r1 = resolver_with("system", vec![("A", "93.184.216.34")]);
+        let r2 = resolver_with("1.1.1.1", vec![("A", "93.184.216.99")]);
+        let drift = compute_resolver_drift(&[r1, r2]);
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].record_type, "A");
+        assert_eq!(drift[0].differences["system"], vec!["93.184.216.34"]);
+        assert_eq!(drift[0].differences["1.1.1.1"], vec!["93.184.216.99"]);
+    }
+
+    #[test]
+    fn parses_dmarc_policy_and_checks_soa_sync() {
+        assert_eq!(
+            parse_dmarc_policy("v=DMARC1; p=reject; rua=mailto:sec@example.com").as_deref(),
+            Some("reject")
+        );
+        assert_eq!(
+            parse_dmarc_policy("v=DMARC1; p=None;").as_deref(),
+            Some("none")
+        );
+        assert!(check_soa_in_sync(&[
+            SoaSerialResult {
+                nameserver: "ns1".to_string(),
+                server_ip: "1.1.1.1".to_string(),
+                serial: Some(2026121401),
+                error: None,
+            },
+            SoaSerialResult {
+                nameserver: "ns2".to_string(),
+                server_ip: "1.1.1.2".to_string(),
+                serial: Some(2026121401),
+                error: None,
+            },
+        ]));
+        assert!(!check_soa_in_sync(&[
+            SoaSerialResult {
+                nameserver: "ns1".to_string(),
+                server_ip: "1.1.1.1".to_string(),
+                serial: Some(2026121401),
+                error: None,
+            },
+            SoaSerialResult {
+                nameserver: "ns2".to_string(),
+                server_ip: "1.1.1.2".to_string(),
+                serial: Some(2026121402),
+                error: None,
+            },
+        ]));
+    }
+}

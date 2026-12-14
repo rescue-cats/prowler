@@ -1,0 +1,13 @@
+.git
+.gitignore
+.github/
+target/
+dist/
+*.log
+.env
+.env.*
+.DS_Store
+docs/
+GEMINI.md
+README.md
+docker-bake.hcl
