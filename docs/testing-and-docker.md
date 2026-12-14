@@ -17,7 +17,7 @@ Never install toolchains or run host builds (`cargo build`, `cargo test`, `cargo
 1. **`chef`** (`lukemathwalker/cargo-chef:latest-rust-1.92-alpine` + `musl-dev`, `gcc`, `lld`, `rustfmt`, `clippy`): Base toolchain image with `CARGO_INCREMENTAL=0` for smaller, faster-to-cache layers.
 2. **`planner`**: Copies `Cargo.toml`, `Cargo.lock`, and `crates/` and runs `cargo chef prepare --recipe-path recipe.json`.
 3. **`cacher-dev`**: Runs `cargo chef cook --all-targets --locked --recipe-path recipe.json` with `lld` (`RUSTFLAGS="-C link-arg=-fuse-ld=lld"`), producing a cacheable image layer of pre-compiled debug/test dependencies.
-4. **`cacher`**: Runs `cargo chef cook --release --locked --target x86_64-unknown-linux-musl` (`RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-fuse-ld=lld"`) with BuildKit cache mounts.
+4. **`cacher`**: Runs `cargo chef cook --release --locked --target x86_64-unknown-linux-musl` (`RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-fuse-ld=lld"`), producing a cacheable image layer with both registry sources and pre-compiled release dependencies.
 5. **`lint`** (`FROM cacher-dev`): Runs `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings`.
 6. **`test`** (`FROM cacher-dev`): Runs `cargo test --locked --workspace` (binds only to `127.0.0.1` ephemeral ports; requires no internet access).
 7. **`builder`** (`FROM cacher`): Compiles and strips static binary `prowler` (`--release --locked --target x86_64-unknown-linux-musl`) and creates minimal `/tmp/passwd` for non-root `65532:65532`.
