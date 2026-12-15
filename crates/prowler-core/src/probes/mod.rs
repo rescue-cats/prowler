@@ -108,13 +108,13 @@ impl CheckOptions {
 
 /// Evaluate base health criteria for a `DiagnosticReport` according to its `TargetKind`.
 ///
-/// For `TargetKind::Http`, returns `true` (preserving v0.1/v0.2 semantics where assertions
-/// govern `passed`). For non-HTTP kinds (`tcp`, `tls`, `dns`, `trace`), checks that the
-/// primary protocol probe succeeded.
+/// For `TargetKind::Http`, fails if the HTTP probe itself errored (while allowing
+/// `Skipped` when running `--only dns`/`--only tls`). For non-HTTP kinds (`tcp`, `tls`,
+/// `dns`, `trace`), checks that the primary protocol probe succeeded.
 #[must_use]
 pub fn base_probe_passed(report: &DiagnosticReport) -> bool {
     match report.target.kind() {
-        TargetKind::Http => true,
+        TargetKind::Http => report.http.status != ProbeStatus::Error,
         TargetKind::Tcp => {
             report.transport.status == ProbeStatus::Ok
                 && report
@@ -374,6 +374,13 @@ mod tests {
                 certificates: vec![],
             },
         );
+        assert!(!base_probe_passed(&report));
+
+        let http_target = parse_target("https://example.com").unwrap();
+        report.target = http_target;
+        report.http = ProbeResult::skipped();
+        assert!(base_probe_passed(&report));
+        report.http = ProbeResult::error(500, "max_redirects_exceeded", "too many redirects");
         assert!(!base_probe_passed(&report));
     }
 }

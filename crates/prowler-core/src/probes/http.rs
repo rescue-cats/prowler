@@ -293,7 +293,7 @@ where
         let _ = conn.await;
     });
 
-    let req = build_request(target, custom_headers)?;
+    let req = build_request(target, custom_headers, false)?;
     let ttfb_start = Instant::now();
     let mut resp = timeout(per_timeout, sender.send_request(req))
         .await
@@ -366,7 +366,7 @@ where
         let _ = conn.await;
     });
 
-    let req = build_request(target, custom_headers)?;
+    let req = build_request(target, custom_headers, true)?;
     let ttfb_start = Instant::now();
     let mut resp = timeout(per_timeout, sender.send_request(req))
         .await
@@ -519,17 +519,24 @@ async fn execute_http3_hop(
 fn build_request(
     target: &TargetInfo,
     custom_headers: &[(String, String)],
+    is_http2: bool,
 ) -> Result<Request<Empty<Bytes>>, (&'static str, String)> {
     let default_port = if target.scheme == "http" { 80 } else { 443 };
-    let host_header = if target.port == default_port {
-        target.host.clone()
+    let formatted_host = if target.host.contains(':') {
+        format!("[{}]", target.host)
     } else {
-        format!("{}:{}", target.host, target.port)
+        target.host.clone()
+    };
+    let host_header = if target.port == default_port {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{}", target.port)
     };
 
-    let has_host = custom_headers
+    let custom_host = custom_headers
         .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str());
     let has_ua = custom_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
@@ -537,10 +544,21 @@ fn build_request(
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
 
-    let mut builder = Request::builder().method("GET").uri(&target.path);
-    if !has_host {
-        builder = builder.header("host", host_header);
-    }
+    let mut builder = if is_http2 {
+        // RFC 9113 §8.3.1: HTTP/2 requests MUST carry `:scheme` and SHOULD carry
+        // the target host in `:authority` via an absolute-form URI so `hyper` emits
+        // `:scheme: https` and `:authority: <host>` instead of defaulting to `http`.
+        let authority = custom_host.unwrap_or(&host_header);
+        let uri = format!("{}://{}{}", target.scheme, authority, target.path);
+        Request::builder().method("GET").uri(uri)
+    } else {
+        let mut b = Request::builder().method("GET").uri(&target.path);
+        if custom_host.is_none() {
+            b = b.header("host", host_header);
+        }
+        b
+    };
+
     if !has_ua {
         builder = builder.header("user-agent", "prowler/0.1");
     }
@@ -548,6 +566,9 @@ fn build_request(
         builder = builder.header("accept", "*/*");
     }
     for (k, v) in custom_headers {
+        if is_http2 && k.eq_ignore_ascii_case("host") {
+            continue;
+        }
         builder = builder.header(k.as_str(), v.as_str());
     }
 
@@ -614,17 +635,62 @@ fn format_url(target: &TargetInfo) -> String {
 }
 
 fn resolve_redirect_target(current: &TargetInfo, location: &str) -> Result<TargetInfo, String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        parse_target(location).map_err(|e| e.to_string())
-    } else if location.starts_with('/') {
+    let loc = location.trim();
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        parse_target(loc).map_err(|e| e.to_string())
+    } else if loc.starts_with("//") {
+        parse_target(&format!("{}:{loc}", current.scheme)).map_err(|e| e.to_string())
+    } else if loc.starts_with('/') {
         let mut next = current.clone();
-        next.path = location.to_string();
+        next.path = loc.to_string();
+        next.raw = format_url(&next);
+        Ok(next)
+    } else if loc.starts_with('?') {
+        let base_path = current
+            .path
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(&current.path);
+        let mut next = current.clone();
+        next.path = format!("{base_path}{loc}");
         next.raw = format_url(&next);
         Ok(next)
     } else {
         let mut next = current.clone();
-        next.path = format!("/{location}");
+        next.path = format!("/{loc}");
         next.raw = format_url(&next);
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_request_sets_absolute_uri_for_http2_and_origin_form_for_http1() {
+        let target = parse_target("https://www.locaweb.com.br/").unwrap();
+
+        let h1 = build_request(&target, &[], false).unwrap();
+        assert_eq!(h1.uri().to_string(), "/");
+        assert_eq!(h1.headers().get("host").unwrap(), "www.locaweb.com.br");
+
+        let h2 = build_request(&target, &[], true).unwrap();
+        assert_eq!(h2.uri().scheme_str(), Some("https"));
+        assert_eq!(
+            h2.uri().authority().map(|a| a.as_str()),
+            Some("www.locaweb.com.br")
+        );
+        assert_eq!(h2.uri().path(), "/");
+        assert!(h2.headers().get("host").is_none());
+
+        let custom = vec![("Host".to_string(), "override.example.com".to_string())];
+        let h2_custom = build_request(&target, &custom, true).unwrap();
+        assert_eq!(
+            h2_custom.uri().authority().map(|a| a.as_str()),
+            Some("override.example.com")
+        );
+        assert!(h2_custom.headers().get("host").is_none());
     }
 }

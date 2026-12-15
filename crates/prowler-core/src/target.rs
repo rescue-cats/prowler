@@ -90,8 +90,18 @@ pub fn parse_target(raw: &str) -> Result<TargetInfo, TargetError> {
         None => ("https".to_string(), trimmed),
     };
 
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let suffix = &rest[idx..];
+            let normalized_path = if suffix.starts_with('/') {
+                suffix.to_string()
+            } else if suffix.starts_with('?') {
+                format!("/{suffix}")
+            } else {
+                "/".to_string()
+            };
+            (&rest[..idx], normalized_path)
+        }
         None => (rest, "/".to_string()),
     };
 
@@ -114,9 +124,13 @@ pub fn parse_target(raw: &str) -> Result<TargetInfo, TargetError> {
         let ipv6_host = &after_bracket[..end_bracket];
         let remainder = &after_bracket[end_bracket + 1..];
         let port = if let Some(port_str) = remainder.strip_prefix(':') {
-            port_str
-                .parse::<u16>()
-                .map_err(|_| TargetError::InvalidPort(port_str.to_string()))?
+            if port_str.is_empty() {
+                default_port.ok_or_else(|| TargetError::MissingPort(raw.to_string()))?
+            } else {
+                port_str
+                    .parse::<u16>()
+                    .map_err(|_| TargetError::InvalidPort(port_str.to_string()))?
+            }
         } else if remainder.is_empty() {
             default_port.ok_or_else(|| TargetError::MissingPort(raw.to_string()))?
         } else {
@@ -124,9 +138,13 @@ pub fn parse_target(raw: &str) -> Result<TargetInfo, TargetError> {
         };
         (ipv6_host.to_string(), port)
     } else if let Some((h, port_str)) = authority.rsplit_once(':') {
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| TargetError::InvalidPort(port_str.to_string()))?;
+        let port = if port_str.is_empty() {
+            default_port.ok_or_else(|| TargetError::MissingPort(raw.to_string()))?
+        } else {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| TargetError::InvalidPort(port_str.to_string()))?
+        };
         (h.to_ascii_lowercase(), port)
     } else {
         let port = default_port.ok_or_else(|| TargetError::MissingPort(raw.to_string()))?;
@@ -242,6 +260,24 @@ mod tests {
         assert_eq!(info.host, "::1");
         assert_eq!(info.port, 8443);
         assert_eq!(info.path, "/status");
+    }
+
+    #[test]
+    fn parses_rfc3986_empty_port_and_query_without_slash() {
+        let empty_port = parse_target("https://www.locaweb.com.br:/").unwrap();
+        assert_eq!(empty_port.host, "www.locaweb.com.br");
+        assert_eq!(empty_port.port, 443);
+        assert_eq!(empty_port.path, "/");
+
+        let ipv6_empty = parse_target("http://[::1]:/health").unwrap();
+        assert_eq!(ipv6_empty.host, "::1");
+        assert_eq!(ipv6_empty.port, 80);
+        assert_eq!(ipv6_empty.path, "/health");
+
+        let query_only = parse_target("https://www.locaweb.com.br?utm=1").unwrap();
+        assert_eq!(query_only.host, "www.locaweb.com.br");
+        assert_eq!(query_only.port, 443);
+        assert_eq!(query_only.path, "/?utm=1");
     }
 
     #[test]
