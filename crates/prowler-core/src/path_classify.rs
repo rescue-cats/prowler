@@ -11,6 +11,8 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::report::{HttpReport, ProbeResult, ProbeStatus, TraceReport, TransportReport};
+
 /// Per-hop aggregated probe telemetry over a constant 5-tuple window `W`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathHopSample {
@@ -178,6 +180,73 @@ pub struct PathClassification {
     pub opaque_segments: Vec<OpaqueSegment>,
     pub attributed_culprit_ttl: Option<u8>,
     pub opaque_segment: Option<(u8, u8)>,
+}
+
+/// Build `PathHopSample`s from a `TraceReport` anchored by the destination's
+/// TCP/HTTP probe ground truth and run bottom-up `classify_path`.
+#[must_use]
+pub fn classify_trace_report(
+    trace: &TraceReport,
+    transport: &ProbeResult<TransportReport>,
+    http: &ProbeResult<HttpReport>,
+) -> PathClassification {
+    let mut samples: Vec<PathHopSample> = trace
+        .hops
+        .iter()
+        .map(|h| {
+            let ip = h.ip.as_deref().and_then(|s| s.parse::<IpAddr>().ok());
+            let responded = ip.is_some();
+            let rtt_ms = h.rtt_us.map(|us| (us as f64) / 1000.0);
+            PathHopSample {
+                ttl: h.ttl,
+                ip,
+                sent: 1,
+                received: u32::from(responded),
+                rtt_p50_ms: rtt_ms,
+                rtt_p95_ms: rtt_ms,
+                is_destination: h.reached_destination,
+            }
+        })
+        .collect();
+
+    // If traceroute UDP/ICMP probes were filtered at the edge, anchor bottom-up
+    // classification on the TCP SYN-ACK or HTTP destination probe ground truth.
+    let has_dest_hop = samples.iter().any(|s| s.is_destination && s.responded());
+    if !has_dest_hop {
+        let tcp_rtt_ms = transport
+            .data
+            .as_ref()
+            .and_then(|t| t.tcp.data.as_ref())
+            .map(|tcp| (tcp.connect_us as f64) / 1000.0);
+        let http_ok = http.status == ProbeStatus::Ok && http.data.is_some();
+        let http_rtt_ms = http
+            .data
+            .as_ref()
+            .and_then(|h| h.hops.first())
+            .map(|hop| (hop.timings.connect_us as f64) / 1000.0);
+
+        if tcp_rtt_ms.is_some() || http_ok {
+            let dest_ip = trace.target_ip.parse::<IpAddr>().ok();
+            let dest_rtt = tcp_rtt_ms.or(http_rtt_ms);
+            let next_ttl = samples
+                .iter()
+                .map(|s| s.ttl)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            samples.push(PathHopSample {
+                ttl: next_ttl,
+                ip: dest_ip,
+                sent: 1,
+                received: 1,
+                rtt_p50_ms: dest_rtt,
+                rtt_p95_ms: dest_rtt,
+                is_destination: true,
+            });
+        }
+    }
+
+    classify_path(&samples, &PathClassifyConfig::default())
 }
 
 /// Run the deterministic bottom-up path classification pass over a snapshot of hops.

@@ -182,7 +182,16 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         run_trace_probe(ip, &cfg).await
     };
 
-    let (transport, tls, http, trace) = tokio::join!(transport_fut, tls_fut, http_fut, trace_fut);
+    let (transport, tls, http, mut trace) =
+        tokio::join!(transport_fut, tls_fut, http_fut, trace_fut);
+
+    if let Some(trace_report) = trace.data.as_mut() {
+        trace_report.classification = Some(crate::path_classify::classify_trace_report(
+            trace_report,
+            &transport,
+            &http,
+        ));
+    }
 
     let mut report = DiagnosticReport {
         schema_version: SCHEMA_VERSION,
