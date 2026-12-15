@@ -614,16 +614,30 @@ fn format_url(target: &TargetInfo) -> String {
 }
 
 fn resolve_redirect_target(current: &TargetInfo, location: &str) -> Result<TargetInfo, String> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        parse_target(location).map_err(|e| e.to_string())
-    } else if location.starts_with('/') {
+    let loc = location.trim();
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        parse_target(loc).map_err(|e| e.to_string())
+    } else if loc.starts_with("//") {
+        parse_target(&format!("{}:{loc}", current.scheme)).map_err(|e| e.to_string())
+    } else if loc.starts_with('/') {
         let mut next = current.clone();
-        next.path = location.to_string();
+        next.path = loc.to_string();
+        next.raw = format_url(&next);
+        Ok(next)
+    } else if loc.starts_with('?') {
+        let base_path = current
+            .path
+            .split_once('?')
+            .map(|(p, _)| p)
+            .unwrap_or(&current.path);
+        let mut next = current.clone();
+        next.path = format!("{base_path}{loc}");
         next.raw = format_url(&next);
         Ok(next)
     } else {
         let mut next = current.clone();
-        next.path = format!("/{location}");
+        next.path = format!("/{loc}");
         next.raw = format_url(&next);
         Ok(next)
     }
