@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use prowler_core::{
-    CheckOptions, DiagnosticReport, HttpProtocolPin, ProbeKind, TargetAssertions, apply_assertions,
-    parse_target, run_check,
+    CheckOptions, DiagnosticReport, HttpMethod, HttpProtocolPin, ProbeKind, TargetAssertions,
+    apply_assertions, parse_target, run_check,
 };
 use tokio::sync::Semaphore;
 
@@ -89,6 +89,17 @@ async fn run_check_command(args: CheckArgs) -> ExitCode {
         }
     };
 
+    let cli_method = match args.method.as_deref() {
+        Some(raw) => match HttpMethod::from_str(raw) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     if let Some(config_path) = &args.config {
         let cfg = match load_config(config_path, true) {
             Ok(c) => c,
@@ -136,9 +147,13 @@ async fn run_check_command(args: CheckArgs) -> ExitCode {
                 include_trace: args.trace,
                 only_probes: only_probes.clone(),
                 protocol_pin: pin,
+                http_method: cli_method.or(t.method).unwrap_or(HttpMethod::Get),
+                http_body: args.body.clone().or(t.body),
+                follow_redirects: !args.no_follow_redirects && t.follow_redirects.unwrap_or(true),
                 max_redirects: cfg.defaults.max_redirects,
                 origin_ip,
                 http_headers: merged_headers,
+                block_private_ips: args.block_private_ips,
                 ..CheckOptions::default()
             };
             planned.push((t.name, target, opts, t.assert));
@@ -239,9 +254,13 @@ async fn run_check_command(args: CheckArgs) -> ExitCode {
         include_trace: args.trace,
         only_probes,
         protocol_pin: cli_protocol_pin.unwrap_or(HttpProtocolPin::Auto),
+        http_method: cli_method.unwrap_or(HttpMethod::Get),
+        http_body: args.body,
+        follow_redirects: !args.no_follow_redirects,
         max_redirects: args.max_redirects,
         origin_ip: cli_origin_ip,
         http_headers: cli_headers,
+        block_private_ips: args.block_private_ips,
         ..CheckOptions::default()
     };
 

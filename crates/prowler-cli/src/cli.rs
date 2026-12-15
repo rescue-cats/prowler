@@ -92,6 +92,22 @@ pub struct CheckArgs {
     /// Custom HTTP request header (repeatable, e.g. -H "Authorization: Bearer ...")
     #[arg(short = 'H', long = "header")]
     pub headers: Vec<String>,
+
+    /// HTTP request method (GET, HEAD, POST, PUT)
+    #[arg(short = 'X', long = "method")]
+    pub method: Option<String>,
+
+    /// Optional HTTP request body (for POST/PUT)
+    #[arg(short = 'd', long = "body")]
+    pub body: Option<String>,
+
+    /// Do not follow HTTP 3xx redirects
+    #[arg(long = "no-follow-redirects")]
+    pub no_follow_redirects: bool,
+
+    /// Block connections and redirects to private, loopback, or cloud-metadata IP ranges
+    #[arg(long = "block-private-ips")]
+    pub block_private_ips: bool,
 }
 
 #[derive(Debug, Args)]

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::report::{AssertionResult, DiagnosticReport, ProbeStatus};
 
@@ -14,6 +16,11 @@ pub struct TargetAssertions {
     pub max_ttfb_ms: Option<u64>,
     pub no_resolver_drift: Option<bool>,
     pub require_ocsp_stapling: Option<bool>,
+    pub require_dnssec: Option<bool>,
+    pub body_contains: Option<String>,
+    pub body_regex: Option<String>,
+    #[serde(default)]
+    pub json_path_eq: BTreeMap<String, String>,
     #[serde(default)]
     pub expected_dns: BTreeMap<String, Vec<String>>,
 }
@@ -27,6 +34,10 @@ impl TargetAssertions {
             && self.max_ttfb_ms.is_none()
             && self.no_resolver_drift.is_none()
             && self.require_ocsp_stapling.is_none()
+            && self.require_dnssec.is_none()
+            && self.body_contains.is_none()
+            && self.body_regex.is_none()
+            && self.json_path_eq.is_empty()
             && self.expected_dns.is_empty()
     }
 }
@@ -69,6 +80,22 @@ pub fn evaluate_assertions(
 
     if rules.require_ocsp_stapling == Some(true) {
         results.push(eval_require_ocsp_stapling(report));
+    }
+
+    if rules.require_dnssec == Some(true) {
+        results.push(eval_require_dnssec(report));
+    }
+
+    if let Some(needle) = &rules.body_contains {
+        results.push(eval_body_contains(report, needle));
+    }
+
+    if let Some(pattern) = &rules.body_regex {
+        results.push(eval_body_regex(report, pattern));
+    }
+
+    for (path, expected_val) in &rules.json_path_eq {
+        results.push(eval_json_path_eq(report, path, expected_val));
     }
 
     for (record_type, expected_values) in &rules.expected_dns {
@@ -457,6 +484,263 @@ fn eval_expected_dns(
     }
 }
 
+fn eval_require_dnssec(report: &DiagnosticReport) -> AssertionResult {
+    if report.dns.status != ProbeStatus::Ok {
+        return AssertionResult {
+            rule: "require_dnssec".to_string(),
+            passed: false,
+            expected: "DNSSEC AD validated".to_string(),
+            actual: probe_unavailable_label(report.dns.status).to_string(),
+            message: report.dns.error.as_ref().map(|e| e.message.clone()),
+        };
+    }
+
+    let Some(dns) = &report.dns.data else {
+        return AssertionResult {
+            rule: "require_dnssec".to_string(),
+            passed: false,
+            expected: "DNSSEC AD validated".to_string(),
+            actual: "<missing data>".to_string(),
+            message: None,
+        };
+    };
+
+    let recursive: Vec<_> = dns
+        .resolvers
+        .iter()
+        .filter(|r| !r.name.starts_with("authoritative:") && r.error.is_none())
+        .collect();
+    let ad_count = recursive.iter().filter(|r| r.dnssec_ad).count();
+    let passed = !recursive.is_empty() && ad_count > 0;
+
+    AssertionResult {
+        rule: "require_dnssec".to_string(),
+        passed,
+        expected: "DNSSEC AD validated".to_string(),
+        actual: format!("{ad_count}/{} resolvers set AD flag", recursive.len()),
+        message: if passed {
+            None
+        } else {
+            Some("no recursive DNS resolver returned a validated DNSSEC AD flag".to_string())
+        },
+    }
+}
+
+fn eval_body_contains(report: &DiagnosticReport, needle: &str) -> AssertionResult {
+    if report.http.status != ProbeStatus::Ok {
+        return AssertionResult {
+            rule: "body_contains".to_string(),
+            passed: false,
+            expected: format!("contains '{needle}'"),
+            actual: probe_unavailable_label(report.http.status).to_string(),
+            message: report.http.error.as_ref().map(|e| e.message.clone()),
+        };
+    }
+
+    let Some(body) = report
+        .http
+        .data
+        .as_ref()
+        .and_then(|h| h.response_body.as_deref())
+    else {
+        return AssertionResult {
+            rule: "body_contains".to_string(),
+            passed: false,
+            expected: format!("contains '{needle}'"),
+            actual: "<no response body>".to_string(),
+            message: Some("HTTP response body was not captured (e.g. HEAD request)".to_string()),
+        };
+    };
+
+    let passed = body.contains(needle);
+    AssertionResult {
+        rule: "body_contains".to_string(),
+        passed,
+        expected: format!("contains '{needle}'"),
+        actual: if passed {
+            "matched".to_string()
+        } else {
+            format!("not found ({} bytes inspected)", body.len())
+        },
+        message: if passed {
+            None
+        } else {
+            Some(format!("response body did not contain '{needle}'"))
+        },
+    }
+}
+
+fn eval_body_regex(report: &DiagnosticReport, pattern: &str) -> AssertionResult {
+    let re = match RegexBuilder::new(pattern).size_limit(256 * 1024).build() {
+        Ok(r) => r,
+        Err(err) => {
+            return AssertionResult {
+                rule: "body_regex".to_string(),
+                passed: false,
+                expected: format!("matches /{pattern}/"),
+                actual: "<invalid regex>".to_string(),
+                message: Some(format!("invalid body_regex '{pattern}': {err}")),
+            };
+        }
+    };
+
+    if report.http.status != ProbeStatus::Ok {
+        return AssertionResult {
+            rule: "body_regex".to_string(),
+            passed: false,
+            expected: format!("matches /{pattern}/"),
+            actual: probe_unavailable_label(report.http.status).to_string(),
+            message: report.http.error.as_ref().map(|e| e.message.clone()),
+        };
+    }
+
+    let Some(body) = report
+        .http
+        .data
+        .as_ref()
+        .and_then(|h| h.response_body.as_deref())
+    else {
+        return AssertionResult {
+            rule: "body_regex".to_string(),
+            passed: false,
+            expected: format!("matches /{pattern}/"),
+            actual: "<no response body>".to_string(),
+            message: Some("HTTP response body was not captured (e.g. HEAD request)".to_string()),
+        };
+    };
+
+    let passed = re.is_match(body);
+    AssertionResult {
+        rule: "body_regex".to_string(),
+        passed,
+        expected: format!("matches /{pattern}/"),
+        actual: if passed {
+            "matched".to_string()
+        } else {
+            format!("no match ({} bytes inspected)", body.len())
+        },
+        message: if passed {
+            None
+        } else {
+            Some(format!("response body did not match regex /{pattern}/"))
+        },
+    }
+}
+
+fn resolve_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let trimmed = path
+        .trim()
+        .strip_prefix("$.")
+        .or_else(|| path.trim().strip_prefix('$'))
+        .unwrap_or(path.trim());
+    if trimmed.is_empty() {
+        return Some(root);
+    }
+
+    let mut current = root;
+    for raw_seg in trimmed.split('.') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        // Support `items[0]` syntax as well as `items.0`
+        if let Some((key, rest)) = raw_seg.split_once('[') {
+            if !key.is_empty() {
+                current = current.get(key)?;
+            }
+            for bracket in rest.split('[') {
+                let idx_str = bracket.trim_end_matches(']');
+                let idx: usize = idx_str.parse().ok()?;
+                current = current.get(idx)?;
+            }
+        } else if let Some(arr) = current.as_array() {
+            let idx: usize = raw_seg.parse().ok()?;
+            current = arr.get(idx)?;
+        } else {
+            current = current.get(raw_seg)?;
+        }
+    }
+    Some(current)
+}
+
+fn json_value_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn eval_json_path_eq(report: &DiagnosticReport, path: &str, expected: &str) -> AssertionResult {
+    let rule = format!("json_path_eq.{path}");
+
+    if report.http.status != ProbeStatus::Ok {
+        return AssertionResult {
+            rule,
+            passed: false,
+            expected: expected.to_string(),
+            actual: probe_unavailable_label(report.http.status).to_string(),
+            message: report.http.error.as_ref().map(|e| e.message.clone()),
+        };
+    }
+
+    let Some(body) = report
+        .http
+        .data
+        .as_ref()
+        .and_then(|h| h.response_body.as_deref())
+    else {
+        return AssertionResult {
+            rule,
+            passed: false,
+            expected: expected.to_string(),
+            actual: "<no response body>".to_string(),
+            message: Some("HTTP response body was not captured (e.g. HEAD request)".to_string()),
+        };
+    };
+
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(err) => {
+            return AssertionResult {
+                rule,
+                passed: false,
+                expected: expected.to_string(),
+                actual: "<invalid json>".to_string(),
+                message: Some(format!("response body is not valid JSON: {err}")),
+            };
+        }
+    };
+
+    match resolve_json_path(&parsed, path) {
+        Some(val) => {
+            let actual = json_value_to_string(val);
+            let passed = actual == expected;
+            AssertionResult {
+                rule,
+                passed,
+                expected: expected.to_string(),
+                actual: actual.clone(),
+                message: if passed {
+                    None
+                } else {
+                    Some(format!(
+                        "JSON path '{path}' returned '{actual}', expected '{expected}'"
+                    ))
+                },
+            }
+        }
+        None => AssertionResult {
+            rule,
+            passed: false,
+            expected: expected.to_string(),
+            actual: "<missing path>".to_string(),
+            message: Some(format!("JSON path '{path}' not found in response body")),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,6 +819,7 @@ mod tests {
             http: ProbeResult::ok(
                 25_000,
                 HttpReport {
+                    method: Some("GET".to_string()),
                     pinned_protocol: None,
                     negotiated_protocol: "h2".to_string(),
                     final_url: "https://api.example.com/".to_string(),
@@ -554,6 +839,10 @@ mod tests {
                         headers: BTreeMap::new(),
                         body_bytes: 128,
                     }],
+                    response_body: Some(
+                        r#"{"status":"ok","services":[{"name":"payments","healthy":true}]}"#
+                            .to_string(),
+                    ),
                 },
             ),
             trace: ProbeResult::skipped(),
@@ -579,12 +868,80 @@ mod tests {
             no_resolver_drift: Some(true),
             require_ocsp_stapling: Some(true),
             expected_dns,
+            ..TargetAssertions::default()
         };
 
         apply_assertions(&mut report, &rules);
         assert!(report.passed);
         assert_eq!(report.assertions.len(), 9);
         assert!(report.assertions.iter().all(|a| a.passed));
+    }
+
+    #[test]
+    fn evaluates_v04_body_json_path_and_dnssec_assertions() {
+        let mut report = sample_passing_report();
+        report.dns.data.as_mut().unwrap().resolvers[0]
+            .records
+            .extend([
+                DnsRecord {
+                    record_type: "MX".to_string(),
+                    value: "10 mail.example.com.".to_string(),
+                    ttl: 300,
+                },
+                DnsRecord {
+                    record_type: "TXT".to_string(),
+                    value: "v=spf1 include:_spf.example.com ~all".to_string(),
+                    ttl: 300,
+                },
+                DnsRecord {
+                    record_type: "CAA".to_string(),
+                    value: r#"0 issue "letsencrypt.org""#.to_string(),
+                    ttl: 300,
+                },
+            ]);
+
+        let mut json_path_eq = BTreeMap::new();
+        json_path_eq.insert("$.status".to_string(), "ok".to_string());
+        json_path_eq.insert("services[0].healthy".to_string(), "true".to_string());
+        json_path_eq.insert("services.0.name".to_string(), "payments".to_string());
+
+        let mut expected_dns = BTreeMap::new();
+        expected_dns.insert("MX".to_string(), vec!["10 mail.example.com".to_string()]);
+        expected_dns.insert(
+            "TXT".to_string(),
+            vec!["v=spf1 include:_spf.example.com ~all".to_string()],
+        );
+        expected_dns.insert(
+            "CAA".to_string(),
+            vec![r#"0 issue "letsencrypt.org""#.to_string()],
+        );
+
+        let rules = TargetAssertions {
+            require_dnssec: Some(true),
+            body_contains: Some("payments".to_string()),
+            body_regex: Some(r#""status"\s*:\s*"ok""#.to_string()),
+            json_path_eq,
+            expected_dns,
+            ..TargetAssertions::default()
+        };
+
+        apply_assertions(&mut report, &rules);
+        assert!(report.passed, "assertions: {:?}", report.assertions);
+        assert_eq!(report.assertions.len(), 9);
+        assert!(report.assertions.iter().all(|a| a.passed));
+
+        // Now test failure cases
+        report.dns.data.as_mut().unwrap().resolvers[0].dnssec_ad = false;
+        let fail_rules = TargetAssertions {
+            require_dnssec: Some(true),
+            body_contains: Some("missing-token".to_string()),
+            body_regex: Some(r"nonexistent\d+".to_string()),
+            json_path_eq: BTreeMap::from([("$.status".to_string(), "degraded".to_string())]),
+            ..TargetAssertions::default()
+        };
+        apply_assertions(&mut report, &fail_rules);
+        assert!(!report.passed);
+        assert!(report.assertions.iter().all(|a| !a.passed));
     }
 
     #[test]
@@ -609,6 +966,7 @@ mod tests {
             no_resolver_drift: Some(true),
             require_ocsp_stapling: Some(true),
             expected_dns: BTreeMap::new(),
+            ..TargetAssertions::default()
         };
 
         apply_assertions(&mut report, &rules);

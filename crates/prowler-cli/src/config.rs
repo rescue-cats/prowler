@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{Context, bail};
-use prowler_core::{HttpProtocolPin, TargetAssertions, parse_target};
+use prowler_core::{HttpMethod, HttpProtocolPin, TargetAssertions, parse_target};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +113,12 @@ pub struct TargetConfig {
     pub url: String,
     #[serde(default)]
     pub protocol: Option<String>,
+    #[serde(default)]
+    pub method: Option<HttpMethod>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
     #[serde(default)]
     pub origin_ip: Option<String>,
     #[serde(default)]

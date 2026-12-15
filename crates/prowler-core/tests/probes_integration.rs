@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -9,11 +9,12 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, TXT};
 use hickory_proto::rr::{RData, Record, RecordType};
 use http::{Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prowler_core::{
-    CheckOptions, HttpProtocolPin, ProbeKind, ProbeStatus, parse_target, run_check,
+    CheckOptions, HttpMethod, HttpProtocolPin, ProbeKind, ProbeStatus, TargetAssertions,
+    apply_assertions, parse_target, run_check,
 };
 use quinn::crypto::rustls::QuicServerConfig;
 use rcgen::{CertificateParams, KeyPair};
@@ -388,4 +389,140 @@ async fn dns_probe_falls_back_to_tcp_when_udp_response_is_truncated() {
             .iter()
             .any(|r| r.record_type == "TXT" && r.value == "tcp-fallback-ok")
     );
+}
+
+#[tokio::test]
+async fn http_methods_body_assertions_no_follow_and_ssrf_guard() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let body_bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+
+                    if path == "/redirect" {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header("location", "http://169.254.169.254/latest/meta-data/")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+
+                    if method == "HEAD" {
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-method", "HEAD")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+
+                    let payload = format!(
+                        r#"{{"method":"{method}","echo":{},"ok":true}}"#,
+                        serde_json::to_string(&body_str).unwrap()
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(payload)))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // 1. POST with JSON body + body_contains + body_regex + json_path_eq assertions
+    let target = parse_target(&format!("http://{addr}/api")).unwrap();
+    let mut only_http = HashSet::new();
+    only_http.insert(ProbeKind::Http);
+    let opts = CheckOptions {
+        timeout: Duration::from_secs(2),
+        only_probes: Some(only_http.clone()),
+        http_method: HttpMethod::Post,
+        http_body: Some("hello-prowler".to_string()),
+        ..CheckOptions::default()
+    };
+    let mut report = run_check(&target, &opts).await;
+    assert_eq!(report.http.status, ProbeStatus::Ok);
+    assert_eq!(
+        report.http.data.as_ref().unwrap().method.as_deref(),
+        Some("POST")
+    );
+    let rules = TargetAssertions {
+        expected_status: Some(200),
+        body_contains: Some("hello-prowler".to_string()),
+        body_regex: Some(r#""method"\s*:\s*"POST""#.to_string()),
+        json_path_eq: BTreeMap::from([
+            ("$.method".to_string(), "POST".to_string()),
+            ("$.echo".to_string(), "hello-prowler".to_string()),
+            ("$.ok".to_string(), "true".to_string()),
+        ]),
+        ..TargetAssertions::default()
+    };
+    apply_assertions(&mut report, &rules);
+    assert!(report.passed, "assertions: {:?}", report.assertions);
+
+    // 2. HEAD request completes cleanly without hanging
+    let head_opts = CheckOptions {
+        timeout: Duration::from_secs(2),
+        only_probes: Some(only_http.clone()),
+        http_method: HttpMethod::Head,
+        ..CheckOptions::default()
+    };
+    let head_report = run_check(&target, &head_opts).await;
+    assert_eq!(head_report.http.status, ProbeStatus::Ok);
+    assert_eq!(head_report.http.data.as_ref().unwrap().final_status, 200);
+
+    // 3. follow_redirects = false stops at 302 without following to 169.254.169.254
+    let redir_target = parse_target(&format!("http://{addr}/redirect")).unwrap();
+    let no_follow_opts = CheckOptions {
+        timeout: Duration::from_secs(2),
+        only_probes: Some(only_http.clone()),
+        follow_redirects: false,
+        ..CheckOptions::default()
+    };
+    let no_follow_report = run_check(&redir_target, &no_follow_opts).await;
+    assert_eq!(no_follow_report.http.status, ProbeStatus::Ok);
+    assert_eq!(
+        no_follow_report.http.data.as_ref().unwrap().final_status,
+        302
+    );
+    assert_eq!(no_follow_report.http.data.as_ref().unwrap().hops.len(), 1);
+
+    // 4. block_private_ips = true blocks direct loopback connection with ssrf_blocked
+    let ssrf_opts = CheckOptions {
+        timeout: Duration::from_secs(2),
+        only_probes: Some(only_http),
+        block_private_ips: true,
+        ..CheckOptions::default()
+    };
+    let ssrf_report = run_check(&target, &ssrf_opts).await;
+    assert_eq!(ssrf_report.http.status, ProbeStatus::Error);
+    assert_eq!(
+        ssrf_report.http.error.as_ref().unwrap().code,
+        "ssrf_blocked"
+    );
+    assert!(!ssrf_report.passed);
 }
