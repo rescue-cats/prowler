@@ -1,18 +1,21 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths-ignore:
       - "docs/**"
       - "README.md"
       - "GEMINI.md"
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
-      - "GEMINI.md"
+  # Temporarily disabled on pull_request (tests are verified locally via docker buildx bake verify).
+  # Uncomment to re-enable PR CI:
+  # pull_request:
+  #   branches: [main]
+  #   paths-ignore:
+  #     - "docs/**"
+  #     - "README.md"
+  #     - "GEMINI.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
