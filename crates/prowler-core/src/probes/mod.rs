@@ -9,15 +9,17 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use rustls::pki_types::CertificateDer;
 
 use crate::probes::dns::{DnsProbeConfig, extract_primary_ip, extract_primary_ips, run_dns_probe};
-use crate::probes::http::{HttpProbeConfig, HttpProtocolPin, run_http_probe};
+use crate::probes::http::{HttpMethod, HttpProbeConfig, HttpProtocolPin, run_http_probe};
 use crate::probes::tls::{TlsProbeConfig, run_tls_probe};
 use crate::probes::trace::{TraceProbeConfig, run_trace_probe};
 use crate::probes::transport::{TransportProbeConfig, run_transport_probe};
 use crate::report::{DiagnosticReport, ProbeResult, ProbeStatus, SCHEMA_VERSION, TargetInfo};
+use crate::ssrf::is_private_or_reserved_ip;
 use crate::target::TargetKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,11 +55,15 @@ pub struct CheckOptions {
     pub include_trace: bool,
     pub only_probes: Option<HashSet<ProbeKind>>,
     pub protocol_pin: HttpProtocolPin,
+    pub http_method: HttpMethod,
+    pub http_body: Option<String>,
+    pub follow_redirects: bool,
     pub max_redirects: usize,
     pub origin_ip: Option<IpAddr>,
     pub http_headers: Vec<(String, String)>,
     pub custom_dns_resolvers: Option<Vec<(String, SocketAddr)>>,
     pub custom_root_certs: Option<Vec<CertificateDer<'static>>>,
+    pub block_private_ips: bool,
 }
 
 impl Default for CheckOptions {
@@ -68,11 +74,15 @@ impl Default for CheckOptions {
             include_trace: false,
             only_probes: None,
             protocol_pin: HttpProtocolPin::Auto,
+            http_method: HttpMethod::Get,
+            http_body: None,
+            follow_redirects: true,
             max_redirects: 10,
             origin_ip: None,
             http_headers: Vec::new(),
             custom_dns_resolvers: None,
             custom_root_certs: None,
+            block_private_ips: false,
         }
     }
 }
@@ -163,9 +173,36 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         None => resolve_target_ip(target, &dns_result, opts.timeout).await,
     };
 
+    let ssrf_blocked_msg: Option<String> = if opts.block_private_ips {
+        let mut blocked = None;
+        for candidate in [
+            opts.origin_ip,
+            resolved_ip,
+            dns_v4.map(IpAddr::V4),
+            dns_v6.map(IpAddr::V6),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if is_private_or_reserved_ip(candidate) {
+                blocked = Some(format!(
+                    "target {} resolved to blocked private or reserved IP {candidate}",
+                    target.host
+                ));
+                break;
+            }
+        }
+        blocked
+    } else {
+        None
+    };
+
     let transport_fut = async {
         if !opts.should_run(target, ProbeKind::Transport) {
             return ProbeResult::skipped();
+        }
+        if let Some(msg) = &ssrf_blocked_msg {
+            return ProbeResult::error(0, "ssrf_blocked", msg.clone());
         }
         let Some(ip) = resolved_ip else {
             return ProbeResult::error(0, "no_resolved_ip", "could not resolve target IP");
@@ -183,6 +220,9 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         let tls_applicable = target.scheme == "https" || target_kind == TargetKind::Tls;
         if !opts.should_run(target, ProbeKind::Tls) || !tls_applicable {
             return ProbeResult::skipped();
+        }
+        if let Some(msg) = &ssrf_blocked_msg {
+            return ProbeResult::error(0, "ssrf_blocked", msg.clone());
         }
         let Some(ip) = resolved_ip else {
             return ProbeResult::error(0, "no_resolved_ip", "could not resolve target IP");
@@ -205,13 +245,20 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         if !opts.should_run(target, ProbeKind::Http) {
             return ProbeResult::skipped();
         }
+        if let Some(msg) = &ssrf_blocked_msg {
+            return ProbeResult::error(0, "ssrf_blocked", msg.clone());
+        }
         let cfg = HttpProbeConfig {
             timeout: opts.timeout,
             protocol_pin: opts.protocol_pin,
+            method: opts.http_method,
+            body: opts.http_body.as_ref().map(|s| Bytes::from(s.clone())),
+            follow_redirects: opts.follow_redirects,
             max_redirects: opts.max_redirects,
             custom_headers: opts.http_headers.clone(),
             force_ip: opts.origin_ip,
             custom_root_certs: opts.custom_root_certs.clone(),
+            block_private_ips: opts.block_private_ips,
         };
         run_http_probe(target, resolved_ip, &cfg).await
     };
@@ -219,6 +266,9 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
     let trace_fut = async {
         if !opts.should_run(target, ProbeKind::Trace) {
             return ProbeResult::skipped();
+        }
+        if let Some(msg) = &ssrf_blocked_msg {
+            return ProbeResult::error(0, "ssrf_blocked", msg.clone());
         }
         let Some(ip) = resolved_ip else {
             return ProbeResult::error(0, "no_resolved_ip", "could not resolve target IP");

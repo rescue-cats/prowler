@@ -240,6 +240,8 @@ pub struct CertInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HttpReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_protocol: Option<String>,
     pub negotiated_protocol: String,
@@ -248,6 +250,10 @@ pub struct HttpReport {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub diagnostic_headers: BTreeMap<String, String>,
     pub hops: Vec<HttpHop>,
+    /// Bounded UTF-8 response body preview of the final hop (in-memory only for
+    /// `body_contains` / `body_regex` / `json_path_eq` assertions; omitted from JSON).
+    #[serde(skip)]
+    pub response_body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
