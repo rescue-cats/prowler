@@ -323,8 +323,10 @@ pub fn render_summary(
                 ),
                 None => "-".to_string(),
             };
+            let method = http.method.as_deref().unwrap_or("GET");
             out.push_str(&format!(
-                "  HTTP:      {} {}  hops={}  [{waterfall}]\n",
+                "  HTTP:      {} {} {}  hops={}  [{waterfall}]\n",
+                method,
                 http.negotiated_protocol,
                 http.final_status,
                 http.hops.len()

@@ -411,7 +411,8 @@ fn render_overview_tab(
 
     let http_line = match (&report.http.status, &report.http.data, &report.http.error) {
         (ProbeStatus::Ok, Some(h), _) => format!(
-            "{} {}  hops={}  total={:.1}ms  ({})",
+            "{} {} {}  hops={}  total={:.1}ms  ({})",
+            h.method.as_deref().unwrap_or("GET"),
             h.negotiated_protocol,
             h.final_status,
             h.hops.len(),
