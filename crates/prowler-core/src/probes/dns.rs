@@ -113,12 +113,12 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
         }
     };
 
-    let (resolvers, mut zone_health) = tokio::join!(
+    let (resolver_pairs, mut zone_health) = tokio::join!(
         async {
             let mut out = Vec::with_capacity(handles.len());
             for handle in handles {
-                if let Ok(res) = handle.await {
-                    out.push(res);
+                if let Ok(pair) = handle.await {
+                    out.push(pair);
                 }
             }
             out
@@ -126,11 +126,18 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
         zone_fut
     );
 
+    let mut resolvers = Vec::with_capacity(resolver_pairs.len());
+    let mut failed_types = Vec::with_capacity(resolver_pairs.len());
+    for (res, failed) in resolver_pairs {
+        resolvers.push(res);
+        failed_types.push(failed);
+    }
+
     if let Some(zh) = &mut zone_health {
         zh.spf_records = extract_spf_records(&resolvers);
     }
 
-    let drift = compute_resolver_drift(&resolvers);
+    let drift = compute_resolver_drift_with_failures(&resolvers, &failed_types);
     let has_drift = !drift.is_empty();
     let any_ok = resolvers.iter().any(|r| r.error.is_none());
     let elapsed_us = started.elapsed().as_micros() as u64;
@@ -385,33 +392,40 @@ async fn query_resolver_all_types(
     qname: &Name,
     recursion_desired: bool,
     per_timeout: Duration,
-) -> ResolverResult {
+) -> (ResolverResult, BTreeSet<String>) {
     let started = Instant::now();
     let mut handles = Vec::with_capacity(RECORD_TYPES.len());
 
     for rtype in RECORD_TYPES {
         let q = qname.clone();
-        handles.push(tokio::spawn(async move {
-            udp_query(server, &q, rtype, recursion_desired, per_timeout).await
-        }));
+        handles.push((
+            rtype,
+            tokio::spawn(async move {
+                udp_query_with_retry(server, &q, rtype, recursion_desired, per_timeout).await
+            }),
+        ));
     }
 
     let mut records = Vec::new();
+    let mut failed_types = BTreeSet::new();
     let mut dnssec_ad = false;
     let mut rcode = String::new();
     let mut first_error: Option<ProbeError> = None;
     let mut succeeded = 0usize;
 
-    for handle in handles {
+    for (rtype, handle) in handles {
         match handle.await {
             Ok(Ok(msg)) => {
                 succeeded += 1;
                 let code_str = format!("{:?}", msg.response_code()).to_ascii_uppercase();
                 if rcode.is_empty() || code_str != "NOERROR" {
-                    rcode = code_str;
+                    rcode = code_str.clone();
                 }
                 if msg.authentic_data() {
                     dnssec_ad = true;
+                }
+                if code_str != "NOERROR" && msg.answers().is_empty() {
+                    failed_types.insert(rtype.to_string());
                 }
                 for ans in msg.answers() {
                     if matches!(ans.record_type(), RecordType::RRSIG | RecordType::OPT) {
@@ -427,11 +441,13 @@ async fn query_resolver_all_types(
                 }
             }
             Ok(Err(err)) => {
+                failed_types.insert(rtype.to_string());
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
             }
             Err(join_err) => {
+                failed_types.insert(rtype.to_string());
                 if first_error.is_none() {
                     first_error = Some(ProbeError {
                         code: "task_error".to_string(),
@@ -449,7 +465,7 @@ async fn query_resolver_all_types(
     });
     records.dedup_by(|a, b| a.record_type == b.record_type && a.value == b.value);
 
-    ResolverResult {
+    let result = ResolverResult {
         name: name.to_string(),
         server_ip: server.ip().to_string(),
         duration_us: started.elapsed().as_micros() as u64,
@@ -461,6 +477,24 @@ async fn query_resolver_all_types(
         dnssec_ad,
         records,
         error: if succeeded == 0 { first_error } else { None },
+    };
+
+    (result, failed_types)
+}
+
+async fn udp_query_with_retry(
+    server: SocketAddr,
+    name: &Name,
+    rtype: RecordType,
+    recursion_desired: bool,
+    per_timeout: Duration,
+) -> Result<Message, ProbeError> {
+    match udp_query(server, name, rtype, recursion_desired, per_timeout).await {
+        Ok(msg) => Ok(msg),
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            udp_query(server, name, rtype, recursion_desired, per_timeout).await
+        }
     }
 }
 
@@ -606,14 +640,25 @@ fn normalize_record_value(value: &str) -> String {
 }
 
 pub fn compute_resolver_drift(resolvers: &[ResolverResult]) -> Vec<ResolverDrift> {
-    let ok_resolvers: Vec<&ResolverResult> =
-        resolvers.iter().filter(|r| r.error.is_none()).collect();
+    let empty_failures = vec![BTreeSet::new(); resolvers.len()];
+    compute_resolver_drift_with_failures(resolvers, &empty_failures)
+}
+
+pub fn compute_resolver_drift_with_failures(
+    resolvers: &[ResolverResult],
+    failed_types: &[BTreeSet<String>],
+) -> Vec<ResolverDrift> {
+    let ok_resolvers: Vec<(usize, &ResolverResult)> = resolvers
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.error.is_none())
+        .collect();
     if ok_resolvers.len() < 2 {
         return Vec::new();
     }
 
     let mut all_types: BTreeSet<String> = BTreeSet::new();
-    for res in &ok_resolvers {
+    for (_, res) in &ok_resolvers {
         for rec in &res.records {
             if rec.record_type.eq_ignore_ascii_case("RRSIG") {
                 continue;
@@ -626,21 +671,34 @@ pub fn compute_resolver_drift(resolvers: &[ResolverResult]) -> Vec<ResolverDrift
     for rtype in all_types {
         let mut by_resolver: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut distinct_sets: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut valid_count = 0usize;
 
-        for res in &ok_resolvers {
+        for (idx, res) in &ok_resolvers {
+            // Exclude resolvers whose sub-query for this record type failed/timed out
+            if failed_types
+                .get(*idx)
+                .is_some_and(|set| set.contains(&rtype))
+            {
+                continue;
+            }
             let mut vals: Vec<String> = res
                 .records
                 .iter()
                 .filter(|r| r.record_type == rtype)
                 .map(|r| normalize_record_value(&r.value))
                 .collect();
+            // Also exclude resolvers that returned a non-NOERROR RCODE with empty answers
+            if vals.is_empty() && !res.rcode.eq_ignore_ascii_case("NOERROR") {
+                continue;
+            }
             vals.sort();
             vals.dedup();
+            valid_count += 1;
             distinct_sets.insert(vals.clone());
             by_resolver.insert(res.name.clone(), vals);
         }
 
-        if distinct_sets.len() > 1 {
+        if valid_count >= 2 && distinct_sets.len() > 1 {
             drifts.push(ResolverDrift {
                 record_type: rtype,
                 differences: by_resolver,
@@ -740,5 +798,31 @@ mod tests {
                 error: None,
             },
         ]));
+    }
+
+    #[test]
+    fn excludes_failed_subquery_from_drift_calculation() {
+        let r1 = resolver_with(
+            "1.1.1.1",
+            vec![("A", "93.184.216.34"), ("TXT", "v=spf1 -all")],
+        );
+        let r2 = resolver_with(
+            "8.8.8.8",
+            vec![("A", "93.184.216.34"), ("TXT", "v=spf1 -all")],
+        );
+        // r3 had a transient UDP timeout on TXT sub-query (empty TXT, but A succeeded)
+        let r3 = resolver_with("9.9.9.9", vec![("A", "93.184.216.34")]);
+
+        let failed = vec![
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["TXT".to_string()]),
+        ];
+
+        let drift = compute_resolver_drift_with_failures(&[r1, r2, r3], &failed);
+        assert!(
+            drift.is_empty(),
+            "failed TXT sub-query must not cause false drift"
+        );
     }
 }
