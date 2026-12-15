@@ -9,7 +9,7 @@ pub use assert::{TargetAssertions, apply_assertions, evaluate_assertions};
 pub use diagnose::{derive_findings, refresh_findings};
 pub use path_classify::{
     ClassifiedHop, DisplaySeverity, HopStatus, OpaqueSegment, PathClassification,
-    PathClassifyConfig, PathHealth, PathHopSample, classify_path,
+    PathClassifyConfig, PathHealth, PathHopSample, classify_path, classify_trace_report,
 };
 pub use probes::http::HttpProtocolPin;
 pub use probes::{CheckOptions, ProbeKind, run_check};
