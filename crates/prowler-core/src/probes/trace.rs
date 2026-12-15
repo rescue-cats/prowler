@@ -65,6 +65,7 @@ pub async fn run_trace_probe(ip: IpAddr, cfg: &TraceProbeConfig) -> ProbeResult<
             max_hops,
             reached,
             hops,
+            classification: None,
         },
     )
 }

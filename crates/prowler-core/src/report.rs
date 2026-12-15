@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::path_classify::PathClassification;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,7 +88,7 @@ pub struct DiagnosticFinding {
     pub hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiagnosticReport {
     pub schema_version: u32,
     pub checked_at: String,
@@ -260,12 +262,14 @@ pub struct HttpTimings {
     pub total_us: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TraceReport {
     pub target_ip: String,
     pub max_hops: u8,
     pub reached: bool,
     pub hops: Vec<TraceHop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<PathClassification>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
