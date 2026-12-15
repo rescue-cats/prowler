@@ -1,11 +1,16 @@
 pub mod assert;
 pub mod diagnose;
+pub mod path_classify;
 pub mod probes;
 pub mod report;
 pub mod target;
 
 pub use assert::{TargetAssertions, apply_assertions, evaluate_assertions};
 pub use diagnose::{derive_findings, refresh_findings};
+pub use path_classify::{
+    ClassifiedHop, DisplaySeverity, HopStatus, OpaqueSegment, PathClassification,
+    PathClassifyConfig, PathHealth, PathHopSample, classify_path,
+};
 pub use probes::http::HttpProtocolPin;
 pub use probes::{CheckOptions, ProbeKind, run_check};
 pub use report::{
