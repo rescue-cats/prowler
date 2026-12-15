@@ -33,7 +33,7 @@ impl TargetAssertions {
 
 pub fn apply_assertions(report: &mut DiagnosticReport, rules: &TargetAssertions) {
     let results = evaluate_assertions(report, rules);
-    report.passed = results.iter().all(|a| a.passed);
+    report.passed = crate::probes::base_probe_passed(report) && results.iter().all(|a| a.passed);
     report.assertions = results;
 }
 

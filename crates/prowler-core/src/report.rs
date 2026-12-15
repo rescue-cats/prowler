@@ -15,6 +15,13 @@ pub struct TargetInfo {
     pub path: String,
 }
 
+impl TargetInfo {
+    #[must_use]
+    pub fn kind(&self) -> crate::target::TargetKind {
+        crate::target::TargetKind::from_scheme(&self.scheme)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeStatus {

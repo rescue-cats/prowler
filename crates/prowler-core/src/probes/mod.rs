@@ -17,7 +17,8 @@ use crate::probes::http::{HttpProbeConfig, HttpProtocolPin, run_http_probe};
 use crate::probes::tls::{TlsProbeConfig, run_tls_probe};
 use crate::probes::trace::{TraceProbeConfig, run_trace_probe};
 use crate::probes::transport::{TransportProbeConfig, run_transport_probe};
-use crate::report::{DiagnosticReport, ProbeResult, SCHEMA_VERSION, TargetInfo};
+use crate::report::{DiagnosticReport, ProbeResult, ProbeStatus, SCHEMA_VERSION, TargetInfo};
+use crate::target::TargetKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProbeKind {
@@ -77,22 +78,68 @@ impl Default for CheckOptions {
 }
 
 impl CheckOptions {
-    fn should_run(&self, kind: ProbeKind) -> bool {
-        match &self.only_probes {
-            Some(set) => set.contains(&kind),
-            None => match kind {
+    fn should_run(&self, target: &TargetInfo, kind: ProbeKind) -> bool {
+        if let Some(set) = &self.only_probes {
+            return set.contains(&kind);
+        }
+        match target.kind() {
+            TargetKind::Http => match kind {
                 ProbeKind::Trace => self.include_trace,
                 _ => true,
             },
+            TargetKind::Tcp => match kind {
+                ProbeKind::Dns | ProbeKind::Transport => true,
+                ProbeKind::Trace => self.include_trace,
+                ProbeKind::Tls | ProbeKind::Http => false,
+            },
+            TargetKind::Tls => match kind {
+                ProbeKind::Dns | ProbeKind::Transport | ProbeKind::Tls => true,
+                ProbeKind::Trace => self.include_trace,
+                ProbeKind::Http => false,
+            },
+            TargetKind::Dns => matches!(kind, ProbeKind::Dns),
+            TargetKind::Trace => matches!(
+                kind,
+                ProbeKind::Dns | ProbeKind::Transport | ProbeKind::Trace
+            ),
         }
+    }
+}
+
+/// Evaluate base health criteria for a `DiagnosticReport` according to its `TargetKind`.
+///
+/// For `TargetKind::Http`, returns `true` (preserving v0.1/v0.2 semantics where assertions
+/// govern `passed`). For non-HTTP kinds (`tcp`, `tls`, `dns`, `trace`), checks that the
+/// primary protocol probe succeeded.
+#[must_use]
+pub fn base_probe_passed(report: &DiagnosticReport) -> bool {
+    match report.target.kind() {
+        TargetKind::Http => true,
+        TargetKind::Tcp => {
+            report.transport.status == ProbeStatus::Ok
+                && report
+                    .transport
+                    .data
+                    .as_ref()
+                    .is_some_and(|t| t.tcp.status == ProbeStatus::Ok)
+        }
+        TargetKind::Tls => {
+            report.tls.status == ProbeStatus::Ok
+                && report.tls.data.as_ref().is_some_and(|t| {
+                    t.chain_error.is_none() && t.hostname_matches_san != Some(false)
+                })
+        }
+        TargetKind::Dns => report.dns.status == ProbeStatus::Ok,
+        TargetKind::Trace => report.trace.status == ProbeStatus::Ok,
     }
 }
 
 pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticReport {
     let total_start = Instant::now();
     let checked_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let target_kind = target.kind();
 
-    let dns_result = if opts.should_run(ProbeKind::Dns) {
+    let dns_result = if opts.should_run(target, ProbeKind::Dns) {
         let dns_cfg = DnsProbeConfig {
             timeout: opts.timeout,
             include_public_dns: opts.include_public_dns,
@@ -117,7 +164,7 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
     };
 
     let transport_fut = async {
-        if !opts.should_run(ProbeKind::Transport) {
+        if !opts.should_run(target, ProbeKind::Transport) {
             return ProbeResult::skipped();
         }
         let Some(ip) = resolved_ip else {
@@ -125,14 +172,16 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         };
         let cfg = TransportProbeConfig {
             timeout: opts.timeout,
-            check_udp_quic: target.scheme == "https" || opts.protocol_pin == HttpProtocolPin::Http3,
+            check_udp_quic: target_kind == TargetKind::Http
+                && (target.scheme == "https" || opts.protocol_pin == HttpProtocolPin::Http3),
             custom_root_certs: opts.custom_root_certs.clone(),
         };
         run_transport_probe(&target.host, ip, dns_v4, dns_v6, target.port, &cfg).await
     };
 
     let tls_fut = async {
-        if !opts.should_run(ProbeKind::Tls) || target.scheme != "https" {
+        let tls_applicable = target.scheme == "https" || target_kind == TargetKind::Tls;
+        if !opts.should_run(target, ProbeKind::Tls) || !tls_applicable {
             return ProbeResult::skipped();
         }
         let Some(ip) = resolved_ip else {
@@ -153,7 +202,7 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
     };
 
     let http_fut = async {
-        if !opts.should_run(ProbeKind::Http) {
+        if !opts.should_run(target, ProbeKind::Http) {
             return ProbeResult::skipped();
         }
         let cfg = HttpProbeConfig {
@@ -168,7 +217,7 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
     };
 
     let trace_fut = async {
-        if !opts.should_run(ProbeKind::Trace) {
+        if !opts.should_run(target, ProbeKind::Trace) {
             return ProbeResult::skipped();
         }
         let Some(ip) = resolved_ip else {
@@ -207,6 +256,7 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         assertions: Vec::new(),
         passed: true,
     };
+    report.passed = base_probe_passed(&report);
     crate::diagnose::refresh_findings(&mut report);
     report
 }
@@ -230,4 +280,100 @@ async fn resolve_target_ip(
     .ok()?
     .ok()?;
     lookup.into_iter().next().map(|s| s.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{TcpReachability, TlsReport, TransportReport};
+    use crate::target::parse_target;
+
+    #[test]
+    fn non_http_target_kinds_select_expected_probes() {
+        let opts = CheckOptions::default();
+
+        let tcp = parse_target("tcp://db.internal:5432").unwrap();
+        assert!(opts.should_run(&tcp, ProbeKind::Dns));
+        assert!(opts.should_run(&tcp, ProbeKind::Transport));
+        assert!(!opts.should_run(&tcp, ProbeKind::Tls));
+        assert!(!opts.should_run(&tcp, ProbeKind::Http));
+        assert!(!opts.should_run(&tcp, ProbeKind::Trace));
+
+        let tls = parse_target("tls://mail.example.com:465").unwrap();
+        assert!(opts.should_run(&tls, ProbeKind::Dns));
+        assert!(opts.should_run(&tls, ProbeKind::Transport));
+        assert!(opts.should_run(&tls, ProbeKind::Tls));
+        assert!(!opts.should_run(&tls, ProbeKind::Http));
+
+        let dns = parse_target("dns://example.com").unwrap();
+        assert!(opts.should_run(&dns, ProbeKind::Dns));
+        assert!(!opts.should_run(&dns, ProbeKind::Transport));
+        assert!(!opts.should_run(&dns, ProbeKind::Tls));
+        assert!(!opts.should_run(&dns, ProbeKind::Http));
+
+        let trace = parse_target("trace://1.1.1.1").unwrap();
+        assert!(opts.should_run(&trace, ProbeKind::Dns));
+        assert!(opts.should_run(&trace, ProbeKind::Transport));
+        assert!(opts.should_run(&trace, ProbeKind::Trace));
+        assert!(!opts.should_run(&trace, ProbeKind::Http));
+    }
+
+    #[test]
+    fn base_probe_passed_evaluates_tcp_and_tls_health() {
+        let tcp_target = parse_target("tcp://127.0.0.1:5432").unwrap();
+        let mut report = DiagnosticReport {
+            schema_version: SCHEMA_VERSION,
+            checked_at: "2026-06-01T00:00:00Z".to_string(),
+            target: tcp_target,
+            total_duration_us: 1000,
+            dns: ProbeResult::skipped(),
+            transport: ProbeResult::error(1000, "refused", "connection refused"),
+            tls: ProbeResult::skipped(),
+            http: ProbeResult::skipped(),
+            trace: ProbeResult::skipped(),
+            findings: vec![],
+            assertions: vec![],
+            passed: true,
+        };
+        assert!(!base_probe_passed(&report));
+
+        report.transport = ProbeResult::ok(
+            1000,
+            TransportReport {
+                resolved_ip: "127.0.0.1".to_string(),
+                tcp: ProbeResult::ok(
+                    1000,
+                    TcpReachability {
+                        port: 5432,
+                        connect_us: 1000,
+                        peer_addr: "127.0.0.1:5432".to_string(),
+                    },
+                ),
+                tcp_v4: None,
+                tcp_v6: None,
+                udp_quic: ProbeResult::skipped(),
+            },
+        );
+        assert!(base_probe_passed(&report));
+
+        let tls_target = parse_target("tls://mail.example.com:465").unwrap();
+        report.target = tls_target;
+        report.tls = ProbeResult::ok(
+            2000,
+            TlsReport {
+                tls_version: "TLSv1.3".to_string(),
+                cipher_suite: "TLS13_AES_256_GCM_SHA384".to_string(),
+                alpn: None,
+                key_exchange_group: None,
+                handshake_us: 2000,
+                chain_complete: false,
+                chain_error: Some("self-signed".to_string()),
+                hostname_matches_san: Some(true),
+                ocsp_stapled: false,
+                ocsp_status: None,
+                certificates: vec![],
+            },
+        );
+        assert!(!base_probe_passed(&report));
+    }
 }
