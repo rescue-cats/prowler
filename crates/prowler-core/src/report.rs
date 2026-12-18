@@ -126,6 +126,8 @@ pub struct DnsReport {
 pub struct ZoneHealthReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone_apex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apex_ns: Vec<String>,
     pub soa_serials: Vec<SoaSerialResult>,
     pub soa_in_sync: bool,
     pub spf_records: Vec<String>,
@@ -153,6 +155,10 @@ pub struct ResolverResult {
     #[serde(default)]
     pub rcode: String,
     pub dnssec_ad: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoritative_aa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnssec_validation_failed: Option<bool>,
     pub records: Vec<DnsRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ProbeError>,
