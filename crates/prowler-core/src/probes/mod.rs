@@ -5,6 +5,7 @@ pub mod trace;
 pub mod transport;
 
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
 use rustls::pki_types::CertificateDer;
+use serde::{Deserialize, Serialize};
 
 use crate::probes::dns::{DnsProbeConfig, extract_primary_ip, extract_primary_ips, run_dns_probe};
 use crate::probes::http::{HttpMethod, HttpProbeConfig, HttpProtocolPin, run_http_probe};
@@ -22,13 +24,151 @@ use crate::report::{DiagnosticReport, ProbeResult, ProbeStatus, SCHEMA_VERSION, 
 use crate::ssrf::is_private_or_reserved_ip;
 use crate::target::TargetKind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProbeKind {
     Dns,
     Transport,
     Tls,
     Http,
     Trace,
+}
+
+impl ProbeKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Transport => "transport",
+            Self::Tls => "tls",
+            Self::Http => "http",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+impl fmt::Display for ProbeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Independent per-layer probe enablement flags.
+///
+/// Allows callers to configure each diagnostic layer (DNS, TCP/Transport, TLS,
+/// HTTP, Trace) independently of `TargetKind` defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeLayers {
+    #[serde(default = "default_true")]
+    pub dns: bool,
+    #[serde(default = "default_true")]
+    pub transport: bool,
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    #[serde(default = "default_true")]
+    pub http: bool,
+    #[serde(default)]
+    pub trace: bool,
+}
+
+impl Default for ProbeLayers {
+    fn default() -> Self {
+        Self {
+            dns: true,
+            transport: true,
+            tls: true,
+            http: true,
+            trace: false,
+        }
+    }
+}
+
+impl ProbeLayers {
+    /// Derive default layer flags matching a legacy `TargetKind` and `include_trace`.
+    #[must_use]
+    pub const fn for_target_kind(kind: TargetKind, include_trace: bool) -> Self {
+        match kind {
+            TargetKind::Http => Self {
+                dns: true,
+                transport: true,
+                tls: true,
+                http: true,
+                trace: include_trace,
+            },
+            TargetKind::Tcp => Self {
+                dns: true,
+                transport: true,
+                tls: false,
+                http: false,
+                trace: include_trace,
+            },
+            TargetKind::Tls => Self {
+                dns: true,
+                transport: true,
+                tls: true,
+                http: false,
+                trace: include_trace,
+            },
+            TargetKind::Dns => Self {
+                dns: true,
+                transport: false,
+                tls: false,
+                http: false,
+                trace: false,
+            },
+            TargetKind::Trace => Self {
+                dns: true,
+                transport: true,
+                tls: false,
+                http: false,
+                trace: true,
+            },
+        }
+    }
+
+    /// Convert enabled layer flags into the `HashSet<ProbeKind>` consumed by `CheckOptions::only_probes`.
+    #[must_use]
+    pub fn to_probe_set(self) -> HashSet<ProbeKind> {
+        let mut set = HashSet::with_capacity(5);
+        if self.dns {
+            set.insert(ProbeKind::Dns);
+        }
+        if self.transport {
+            set.insert(ProbeKind::Transport);
+        }
+        if self.tls {
+            set.insert(ProbeKind::Tls);
+        }
+        if self.http {
+            set.insert(ProbeKind::Http);
+        }
+        if self.trace {
+            set.insert(ProbeKind::Trace);
+        }
+        set
+    }
+
+    /// Build `ProbeLayers` from a `HashSet<ProbeKind>`.
+    #[must_use]
+    pub fn from_probe_set(set: &HashSet<ProbeKind>) -> Self {
+        Self {
+            dns: set.contains(&ProbeKind::Dns),
+            transport: set.contains(&ProbeKind::Transport),
+            tls: set.contains(&ProbeKind::Tls),
+            http: set.contains(&ProbeKind::Http),
+            trace: set.contains(&ProbeKind::Trace),
+        }
+    }
+
+    /// Returns `true` if at least one probe layer is enabled.
+    #[must_use]
+    pub const fn any_enabled(self) -> bool {
+        self.dns || self.transport || self.tls || self.http || self.trace
+    }
 }
 
 impl FromStr for ProbeKind {
@@ -90,6 +230,14 @@ impl Default for CheckOptions {
 }
 
 impl CheckOptions {
+    /// Configure explicit independent probe layers via `only_probes` and `include_trace`.
+    #[must_use]
+    pub fn with_probe_layers(mut self, layers: ProbeLayers) -> Self {
+        self.include_trace = layers.trace;
+        self.only_probes = Some(layers.to_probe_set());
+        self
+    }
+
     fn should_run(&self, target: &TargetInfo, kind: ProbeKind) -> bool {
         if let Some(set) = &self.only_probes {
             return set.contains(&kind);
@@ -118,31 +266,83 @@ impl CheckOptions {
     }
 }
 
-/// Evaluate base health criteria for a `DiagnosticReport` according to its `TargetKind`.
+fn transport_healthy(report: &DiagnosticReport) -> bool {
+    report.transport.status == ProbeStatus::Ok
+        && report
+            .transport
+            .data
+            .as_ref()
+            .is_some_and(|t| t.tcp.status == ProbeStatus::Ok)
+}
+
+fn tls_healthy(report: &DiagnosticReport) -> bool {
+    report.tls.status == ProbeStatus::Ok
+        && report
+            .tls
+            .data
+            .as_ref()
+            .is_some_and(|t| t.chain_error.is_none() && t.hostname_matches_san != Some(false))
+}
+
+fn executed_probes_healthy(report: &DiagnosticReport) -> bool {
+    let dns_ok = report.dns.status == ProbeStatus::Skipped || report.dns.status == ProbeStatus::Ok;
+    let transport_ok = report.transport.status == ProbeStatus::Skipped || transport_healthy(report);
+    let tls_ok = report.tls.status == ProbeStatus::Skipped || tls_healthy(report);
+    let http_ok = report.http.status != ProbeStatus::Error;
+    let trace_ok =
+        report.trace.status == ProbeStatus::Skipped || report.trace.status == ProbeStatus::Ok;
+    dns_ok && transport_ok && tls_ok && http_ok && trace_ok
+}
+
+/// Evaluate base health criteria for a `DiagnosticReport` according to its `TargetKind`
+/// and whichever probe layers were actually executed.
 ///
-/// For `TargetKind::Http`, fails if the HTTP probe itself errored (while allowing
-/// `Skipped` when running `--only dns`/`--only tls`). For non-HTTP kinds (`tcp`, `tls`,
-/// `dns`, `trace`), checks that the primary protocol probe succeeded.
+/// When `http` ran on an HTTP target, health is determined by HTTP status (preserving
+/// existing full-stack HTTP behavior). When `http` was skipped (e.g. `--only dns`,
+/// `--only tls`, or independent layer flags without HTTP), every executed layer must
+/// be healthy. For non-HTTP kinds (`tcp`, `tls`, `dns`, `trace`), checks the primary
+/// protocol probe plus any explicitly enabled higher layers (TLS/HTTP).
 #[must_use]
 pub fn base_probe_passed(report: &DiagnosticReport) -> bool {
     match report.target.kind() {
-        TargetKind::Http => report.http.status != ProbeStatus::Error,
+        TargetKind::Http => {
+            if report.http.status != ProbeStatus::Skipped {
+                report.http.status != ProbeStatus::Error
+            } else {
+                executed_probes_healthy(report)
+            }
+        }
         TargetKind::Tcp => {
-            report.transport.status == ProbeStatus::Ok
-                && report
-                    .transport
-                    .data
-                    .as_ref()
-                    .is_some_and(|t| t.tcp.status == ProbeStatus::Ok)
+            if report.transport.status == ProbeStatus::Skipped {
+                return executed_probes_healthy(report);
+            }
+            transport_healthy(report)
+                && (report.tls.status == ProbeStatus::Skipped || tls_healthy(report))
+                && report.http.status != ProbeStatus::Error
         }
         TargetKind::Tls => {
-            report.tls.status == ProbeStatus::Ok
-                && report.tls.data.as_ref().is_some_and(|t| {
-                    t.chain_error.is_none() && t.hostname_matches_san != Some(false)
-                })
+            if report.tls.status == ProbeStatus::Skipped {
+                return executed_probes_healthy(report);
+            }
+            tls_healthy(report) && report.http.status != ProbeStatus::Error
         }
-        TargetKind::Dns => report.dns.status == ProbeStatus::Ok,
-        TargetKind::Trace => report.trace.status == ProbeStatus::Ok,
+        TargetKind::Dns => {
+            if report.dns.status == ProbeStatus::Skipped {
+                return executed_probes_healthy(report);
+            }
+            report.dns.status == ProbeStatus::Ok
+                && (report.transport.status == ProbeStatus::Skipped || transport_healthy(report))
+                && (report.tls.status == ProbeStatus::Skipped || tls_healthy(report))
+                && report.http.status != ProbeStatus::Error
+        }
+        TargetKind::Trace => {
+            if report.trace.status == ProbeStatus::Skipped {
+                return executed_probes_healthy(report);
+            }
+            report.trace.status == ProbeStatus::Ok
+                && (report.tls.status == ProbeStatus::Skipped || tls_healthy(report))
+                && report.http.status != ProbeStatus::Error
+        }
     }
 }
 
@@ -212,7 +412,7 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
         };
         let cfg = TransportProbeConfig {
             timeout: opts.timeout,
-            check_udp_quic: target_kind == TargetKind::Http
+            check_udp_quic: opts.should_run(target, ProbeKind::Http)
                 && (target.scheme == "https" || opts.protocol_pin == HttpProtocolPin::Http3),
             custom_root_certs: opts.custom_root_certs.clone(),
         };
@@ -220,7 +420,12 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
     };
 
     let tls_fut = async {
-        let tls_applicable = target.scheme == "https" || target_kind == TargetKind::Tls;
+        let explicit_tls = opts
+            .only_probes
+            .as_ref()
+            .is_some_and(|s| s.contains(&ProbeKind::Tls));
+        let tls_applicable =
+            explicit_tls || target.scheme == "https" || target_kind == TargetKind::Tls;
         if !opts.should_run(target, ProbeKind::Tls) || !tls_applicable {
             return ProbeResult::skipped();
         }
@@ -432,8 +637,99 @@ mod tests {
         let http_target = parse_target("https://example.com").unwrap();
         report.target = http_target;
         report.http = ProbeResult::skipped();
+        // While TLS ran with chain_error, skipped HTTP must still reflect TLS failure.
+        assert!(!base_probe_passed(&report));
+        report.tls = ProbeResult::skipped();
         assert!(base_probe_passed(&report));
         report.http = ProbeResult::error(500, "max_redirects_exceeded", "too many redirects");
+        assert!(!base_probe_passed(&report));
+    }
+
+    #[test]
+    fn probe_layers_roundtrip_and_override_target_kind_defaults() {
+        let layers = ProbeLayers {
+            dns: false,
+            transport: true,
+            tls: true,
+            http: false,
+            trace: true,
+        };
+        let opts = CheckOptions::default().with_probe_layers(layers);
+        let http_target = parse_target("https://example.com").unwrap();
+        assert!(!opts.should_run(&http_target, ProbeKind::Dns));
+        assert!(opts.should_run(&http_target, ProbeKind::Transport));
+        assert!(opts.should_run(&http_target, ProbeKind::Tls));
+        assert!(!opts.should_run(&http_target, ProbeKind::Http));
+        assert!(opts.should_run(&http_target, ProbeKind::Trace));
+        assert!(opts.include_trace);
+
+        let tcp_target = parse_target("tcp://mail.example.com:465").unwrap();
+        assert!(opts.should_run(&tcp_target, ProbeKind::Tls));
+        assert!(opts.should_run(&tcp_target, ProbeKind::Trace));
+
+        let roundtripped = ProbeLayers::from_probe_set(&layers.to_probe_set());
+        assert_eq!(roundtripped, layers);
+
+        let json = serde_json::to_string(&layers).unwrap();
+        let decoded: ProbeLayers = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, layers);
+    }
+
+    #[test]
+    fn probe_layers_for_target_kind_matches_legacy_defaults() {
+        assert_eq!(
+            ProbeLayers::for_target_kind(TargetKind::Http, false),
+            ProbeLayers {
+                dns: true,
+                transport: true,
+                tls: true,
+                http: true,
+                trace: false,
+            }
+        );
+        assert_eq!(
+            ProbeLayers::for_target_kind(TargetKind::Dns, true),
+            ProbeLayers {
+                dns: true,
+                transport: false,
+                tls: false,
+                http: false,
+                trace: false,
+            }
+        );
+        assert_eq!(
+            ProbeLayers::for_target_kind(TargetKind::Trace, false),
+            ProbeLayers {
+                dns: true,
+                transport: true,
+                tls: false,
+                http: false,
+                trace: true,
+            }
+        );
+    }
+
+    #[test]
+    fn base_probe_passed_evaluates_executed_layers_when_http_skipped() {
+        let http_target = parse_target("https://example.com").unwrap();
+        let mut report = DiagnosticReport {
+            schema_version: SCHEMA_VERSION,
+            checked_at: "2026-06-01T00:00:00Z".to_string(),
+            target: http_target,
+            total_duration_us: 1000,
+            dns: ProbeResult::error(100, "nxdomain", "no such host"),
+            transport: ProbeResult::skipped(),
+            tls: ProbeResult::skipped(),
+            http: ProbeResult::skipped(),
+            trace: ProbeResult::skipped(),
+            findings: vec![],
+            assertions: vec![],
+            passed: true,
+        };
+        assert!(!base_probe_passed(&report));
+
+        report.dns = ProbeResult::skipped();
+        report.transport = ProbeResult::error(200, "timeout", "tcp connect timed out");
         assert!(!base_probe_passed(&report));
     }
 }

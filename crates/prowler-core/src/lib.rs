@@ -13,7 +13,7 @@ pub use path_classify::{
     PathClassifyConfig, PathHealth, PathHopSample, classify_path, classify_trace_report,
 };
 pub use probes::http::{HttpMethod, HttpProtocolPin};
-pub use probes::{CheckOptions, ProbeKind, base_probe_passed, run_check};
+pub use probes::{CheckOptions, ProbeKind, ProbeLayers, base_probe_passed, run_check};
 pub use report::{
     AssertionResult, CertInfo, CertRole, DiagnosticFinding, DiagnosticReport, DnsRecord, DnsReport,
     FindingSeverity, HttpHop, HttpReport, HttpTimings, ProbeError, ProbeResult, ProbeStatus,
