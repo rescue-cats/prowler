@@ -196,7 +196,9 @@ async fn tls_and_http2_probe_with_redirects_against_local_server() {
     assert_eq!(http.final_status, 200);
     assert_eq!(http.hops.len(), 2);
     assert_eq!(http.hops[0].status, 302);
+    assert_eq!(http.hops[0].tls_version.as_deref(), Some("TLSv1.3"));
     assert_eq!(http.hops[1].status, 200);
+    assert_eq!(http.hops[1].tls_version.as_deref(), Some("TLSv1.3"));
     assert_eq!(http.hops[1].body_bytes, 13);
 }
 
@@ -276,6 +278,7 @@ async fn quic_transport_and_http3_probe_against_local_server() {
     let http = report.http.data.expect("http");
     assert_eq!(http.negotiated_protocol, "h3");
     assert_eq!(http.final_status, 200);
+    assert_eq!(http.hops[0].tls_version.as_deref(), Some("TLSv1.3"));
     assert_eq!(http.hops[0].body_bytes, 8);
 }
 
