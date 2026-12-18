@@ -639,6 +639,43 @@ fn normalize_record_value(value: &str) -> String {
     value.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn is_authoritative_resolver(res: &ResolverResult) -> bool {
+    res.name.starts_with("authoritative:")
+}
+
+fn resolver_has_cname(res: &ResolverResult) -> bool {
+    res.rcode.eq_ignore_ascii_case("NOERROR")
+        && res
+            .records
+            .iter()
+            .any(|r| r.record_type.eq_ignore_ascii_case("CNAME"))
+}
+
+fn is_authoritative_cname_prefix_match(by_resolver: &BTreeMap<String, Vec<String>>) -> bool {
+    let mut recursive_sets: BTreeSet<&Vec<String>> = BTreeSet::new();
+    let mut auth_sets: Vec<&Vec<String>> = Vec::new();
+
+    for (name, vals) in by_resolver {
+        if name.starts_with("authoritative:") {
+            auth_sets.push(vals);
+        } else {
+            recursive_sets.insert(vals);
+        }
+    }
+
+    if recursive_sets.len() != 1 || auth_sets.is_empty() {
+        return false;
+    }
+
+    let Some(recursive_chain) = recursive_sets.into_iter().next() else {
+        return false;
+    };
+
+    auth_sets.into_iter().all(|auth_vals| {
+        !auth_vals.is_empty() && auth_vals.iter().all(|v| recursive_chain.contains(v))
+    })
+}
+
 pub fn compute_resolver_drift(resolvers: &[ResolverResult]) -> Vec<ResolverDrift> {
     let empty_failures = vec![BTreeSet::new(); resolvers.len()];
     compute_resolver_drift_with_failures(resolvers, &empty_failures)
@@ -691,6 +728,15 @@ pub fn compute_resolver_drift_with_failures(
             if vals.is_empty() && !res.rcode.eq_ignore_ascii_case("NOERROR") {
                 continue;
             }
+            // Non-recursive authoritative nameservers queried with RD=0 return only the
+            // first-hop CNAME (and empty A/AAAA) when delegating to an external zone.
+            if vals.is_empty()
+                && (rtype.eq_ignore_ascii_case("A") || rtype.eq_ignore_ascii_case("AAAA"))
+                && is_authoritative_resolver(res)
+                && resolver_has_cname(res)
+            {
+                continue;
+            }
             vals.sort();
             vals.dedup();
             valid_count += 1;
@@ -699,6 +745,11 @@ pub fn compute_resolver_drift_with_failures(
         }
 
         if valid_count >= 2 && distinct_sets.len() > 1 {
+            if rtype.eq_ignore_ascii_case("CNAME")
+                && is_authoritative_cname_prefix_match(&by_resolver)
+            {
+                continue;
+            }
             drifts.push(ResolverDrift {
                 record_type: rtype,
                 differences: by_resolver,
@@ -824,5 +875,113 @@ mod tests {
             drift.is_empty(),
             "failed TXT sub-query must not cause false drift"
         );
+    }
+
+    #[test]
+    fn no_drift_for_authoritative_external_cname_delegation() {
+        let r1 = resolver_with(
+            "1.1.1.1",
+            vec![
+                ("CNAME", "www.example.com.edgekey.net."),
+                ("CNAME", "e83882.dscb.akamaiedge.net."),
+                ("A", "2.18.20.71"),
+                ("AAAA", "2600:1419:4e00:5::17db:43c8"),
+            ],
+        );
+        let r2 = resolver_with(
+            "8.8.8.8",
+            vec![
+                ("CNAME", "www.example.com.edgekey.net."),
+                ("CNAME", "e83882.dscb.akamaiedge.net."),
+                ("A", "2.18.20.71"),
+                ("AAAA", "2600:1419:4e00:5::17db:43c8"),
+            ],
+        );
+        // Non-recursive authoritative NS only returns the first-hop CNAME and no A/AAAA
+        let auth = resolver_with(
+            "authoritative:ns1.example.com",
+            vec![("CNAME", "www.example.com.edgekey.net.")],
+        );
+
+        let drift = compute_resolver_drift(&[r1, r2, auth]);
+        assert!(
+            drift.is_empty(),
+            "authoritative external CNAME delegation must not cause false drift: {drift:?}"
+        );
+    }
+
+    #[test]
+    fn excludes_authoritative_empty_a_on_cname_when_recursive_geodns_differs() {
+        let r1 = resolver_with(
+            "1.1.1.1",
+            vec![
+                ("CNAME", "www.example.com.edgekey.net."),
+                ("CNAME", "e83882.dscb.akamaiedge.net."),
+                ("A", "95.100.156.166"),
+            ],
+        );
+        let r2 = resolver_with(
+            "8.8.8.8",
+            vec![
+                ("CNAME", "www.example.com.edgekey.net."),
+                ("CNAME", "e83882.dscb.akamaiedge.net."),
+                ("A", "2.18.20.71"),
+            ],
+        );
+        let auth = resolver_with(
+            "authoritative:ns1.example.com",
+            vec![("CNAME", "www.example.com.edgekey.net.")],
+        );
+
+        let drift = compute_resolver_drift(&[r1, r2, auth]);
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].record_type, "A");
+        assert!(
+            !drift[0]
+                .differences
+                .contains_key("authoritative:ns1.example.com")
+        );
+        assert_eq!(drift[0].differences.len(), 2);
+    }
+
+    #[test]
+    fn detects_real_cname_drift_when_authoritative_disagrees_with_recursive() {
+        let r1 = resolver_with(
+            "1.1.1.1",
+            vec![
+                ("CNAME", "old.cdn.net."),
+                ("CNAME", "edge.old.cdn.net."),
+                ("A", "1.2.3.4"),
+            ],
+        );
+        let r2 = resolver_with(
+            "8.8.8.8",
+            vec![
+                ("CNAME", "old.cdn.net."),
+                ("CNAME", "edge.old.cdn.net."),
+                ("A", "1.2.3.4"),
+            ],
+        );
+        let auth = resolver_with(
+            "authoritative:ns1.example.com",
+            vec![("CNAME", "new.cdn.net.")],
+        );
+
+        let drift = compute_resolver_drift(&[r1, r2, auth]);
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].record_type, "CNAME");
+    }
+
+    #[test]
+    fn still_detects_missing_a_on_authoritative_without_cname() {
+        let r1 = resolver_with("1.1.1.1", vec![("A", "1.2.3.4")]);
+        let r2 = resolver_with("8.8.8.8", vec![("A", "1.2.3.4")]);
+        // Authoritative has no CNAME and no A record (e.g. stale cache after deletion)
+        let auth = resolver_with("authoritative:ns1.example.com", vec![]);
+
+        let drift = compute_resolver_drift(&[r1, r2, auth]);
+        assert_eq!(drift.len(), 1);
+        assert_eq!(drift[0].record_type, "A");
+        assert!(drift[0].differences["authoritative:ns1.example.com"].is_empty());
     }
 }
