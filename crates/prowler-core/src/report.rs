@@ -261,6 +261,8 @@ pub struct HttpHop {
     pub url: String,
     pub status: u16,
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_version: Option<String>,
     pub timings: HttpTimings,
     pub headers: BTreeMap<String, Vec<String>>,
     pub body_bytes: u64,

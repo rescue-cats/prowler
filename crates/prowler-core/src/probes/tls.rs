@@ -127,6 +127,14 @@ pub fn build_inspecting_client_config(
     Ok((cfg, outcome))
 }
 
+pub(crate) fn format_protocol_version(version: rustls::ProtocolVersion) -> String {
+    match version {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
 pub async fn run_tls_probe(
     host: &str,
     ip: IpAddr,
@@ -204,11 +212,7 @@ pub async fn run_tls_probe(
 
     let tls_version = conn
         .protocol_version()
-        .map(|v| match v {
-            rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
-            rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
-            other => format!("{other:?}"),
-        })
+        .map(format_protocol_version)
         .unwrap_or_else(|| "unknown".to_string());
 
     let cipher_suite = conn

@@ -337,6 +337,7 @@ async fn execute_single_hop(
             &url,
             method,
             body,
+            None,
             dns_us,
             connect_us,
             0,
@@ -374,6 +375,11 @@ async fn execute_single_hop(
         .1
         .alpn_protocol()
         .map(|b| String::from_utf8_lossy(b).into_owned());
+    let tls_version = tls_stream
+        .get_ref()
+        .1
+        .protocol_version()
+        .map(crate::probes::tls::format_protocol_version);
 
     let use_h2 = match cfg.protocol_pin {
         HttpProtocolPin::Http2 => true,
@@ -388,6 +394,7 @@ async fn execute_single_hop(
             &url,
             method,
             body,
+            tls_version,
             dns_us,
             connect_us,
             tls_us,
@@ -403,6 +410,7 @@ async fn execute_single_hop(
             &url,
             method,
             body,
+            tls_version,
             dns_us,
             connect_us,
             tls_us,
@@ -421,6 +429,7 @@ async fn send_hyper_http1<S>(
     url: &str,
     method: HttpMethod,
     req_body: Option<&Bytes>,
+    tls_version: Option<String>,
     dns_us: u64,
     connect_us: u64,
     tls_us: u64,
@@ -485,6 +494,7 @@ where
         url: url.to_string(),
         status,
         protocol: "http/1.1".to_string(),
+        tls_version,
         timings: HttpTimings {
             dns_us,
             connect_us,
@@ -506,6 +516,7 @@ async fn send_hyper_http2<S>(
     url: &str,
     method: HttpMethod,
     req_body: Option<&Bytes>,
+    tls_version: Option<String>,
     dns_us: u64,
     connect_us: u64,
     tls_us: u64,
@@ -573,6 +584,7 @@ where
         url: url.to_string(),
         status,
         protocol: "h2".to_string(),
+        tls_version,
         timings: HttpTimings {
             dns_us,
             connect_us,
@@ -714,6 +726,7 @@ async fn execute_http3_hop(
         url: url.to_string(),
         status,
         protocol: "h3".to_string(),
+        tls_version: Some("TLSv1.3".to_string()),
         timings: HttpTimings {
             dns_us,
             connect_us: 0,

@@ -829,6 +829,7 @@ mod tests {
                         url: "https://api.example.com/".to_string(),
                         status: 200,
                         protocol: "h2".to_string(),
+                        tls_version: Some("TLSv1.3".to_string()),
                         timings: HttpTimings {
                             dns_us: 1_000,
                             connect_us: 5_000,
