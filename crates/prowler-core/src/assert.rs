@@ -770,6 +770,8 @@ mod tests {
                         duration_us: 10_000,
                         rcode: "NOERROR".to_string(),
                         dnssec_ad: true,
+                        authoritative_aa: None,
+                        dnssec_validation_failed: None,
                         records: vec![
                             DnsRecord {
                                 record_type: "A".to_string(),

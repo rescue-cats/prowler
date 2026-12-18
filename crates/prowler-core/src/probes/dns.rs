@@ -31,9 +31,16 @@ const PUBLIC_RESOLVERS: [(&str, &str); 3] = [
     ("9.9.9.9", "9.9.9.9:53"),
 ];
 
+struct DiscoveredZone {
+    apex: Name,
+    apex_ns: Vec<String>,
+    ns_addrs: Vec<(String, SocketAddr)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DnsProbeConfig {
     pub timeout: Duration,
+    pub include_system_dns: bool,
     pub include_public_dns: bool,
     pub custom_resolvers: Option<Vec<(String, SocketAddr)>>,
 }
@@ -60,14 +67,16 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
     };
 
     let mut targets: Vec<(String, SocketAddr, bool)> = Vec::new();
-    let mut auth_zone: Option<(Name, Vec<(String, SocketAddr)>)> = None;
+    let mut auth_zone: Option<DiscoveredZone> = None;
 
     if let Some(custom) = &cfg.custom_resolvers {
         for (name, addr) in custom {
             targets.push((name.clone(), *addr, true));
         }
     } else {
-        if let Some(sys_addr) = system_resolver_addr() {
+        if cfg.include_system_dns
+            && let Some(sys_addr) = system_resolver_addr()
+        {
             targets.push(("system".to_string(), sys_addr, true));
         }
 
@@ -79,11 +88,13 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
             }
         }
 
-        if let Some((apex, ns_list)) = discover_authoritative_zone(&query_name, cfg.timeout).await {
-            if let Some((auth_name, auth_addr)) = ns_list.first() {
+        if let Some(zone) =
+            discover_authoritative_zone(&query_name, cfg.include_system_dns, cfg.timeout).await
+        {
+            if let Some((auth_name, auth_addr)) = zone.ns_addrs.first() {
                 targets.push((format!("authoritative:{auth_name}"), *auth_addr, false));
             }
-            auth_zone = Some((apex, ns_list));
+            auth_zone = Some(zone);
         }
     }
 
@@ -105,9 +116,19 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
     }
 
     // Run SOA serial sync + _dmarc lookup in parallel with standard DNS queries
+    let include_system_dns = cfg.include_system_dns;
     let zone_fut = async {
-        if let Some((apex, ns_list)) = auth_zone {
-            Some(collect_zone_health(&apex, &ns_list, cfg.timeout).await)
+        if let Some(zone) = auth_zone {
+            Some(
+                collect_zone_health(
+                    &zone.apex,
+                    zone.apex_ns,
+                    &zone.ns_addrs,
+                    include_system_dns,
+                    cfg.timeout,
+                )
+                .await,
+            )
         } else {
             None
         }
@@ -202,11 +223,19 @@ fn system_resolver_addr() -> Option<SocketAddr> {
     cfg.name_servers().first().map(|ns| ns.socket_addr)
 }
 
+fn bootstrap_resolver_addr(include_system_dns: bool) -> Option<SocketAddr> {
+    if include_system_dns && let Some(sys) = system_resolver_addr() {
+        return Some(sys);
+    }
+    "1.1.1.1:53".parse::<SocketAddr>().ok()
+}
+
 async fn discover_authoritative_zone(
     name: &Name,
+    include_system_dns: bool,
     per_timeout: Duration,
-) -> Option<(Name, Vec<(String, SocketAddr)>)> {
-    let bootstrap = system_resolver_addr().or_else(|| "1.1.1.1:53".parse::<SocketAddr>().ok())?;
+) -> Option<DiscoveredZone> {
+    let bootstrap = bootstrap_resolver_addr(include_system_dns)?;
 
     let mut current = name.clone();
     let (apex, ns_hosts) = loop {
@@ -230,6 +259,13 @@ async fn discover_authoritative_zone(
         }
         current = current.base_name();
     };
+
+    let mut apex_ns: Vec<String> = ns_hosts
+        .iter()
+        .map(|n| n.to_ascii().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    apex_ns.sort();
+    apex_ns.dedup();
 
     let mut handles = Vec::new();
     for ns_host in ns_hosts.into_iter().take(4) {
@@ -258,13 +294,19 @@ async fn discover_authoritative_zone(
     if resolved.is_empty() {
         None
     } else {
-        Some((apex, resolved))
+        Some(DiscoveredZone {
+            apex,
+            apex_ns,
+            ns_addrs: resolved,
+        })
     }
 }
 
 async fn collect_zone_health(
     apex: &Name,
+    apex_ns: Vec<String>,
     ns_list: &[(String, SocketAddr)],
+    include_system_dns: bool,
     per_timeout: Duration,
 ) -> ZoneHealthReport {
     let apex_str = apex.to_ascii().trim_end_matches('.').to_string();
@@ -302,8 +344,7 @@ async fn collect_zone_health(
     }
 
     let dmarc_fut = async {
-        let bootstrap =
-            system_resolver_addr().or_else(|| "1.1.1.1:53".parse::<SocketAddr>().ok())?;
+        let bootstrap = bootstrap_resolver_addr(include_system_dns)?;
         let dmarc_name = Name::from_ascii(format!("_dmarc.{apex_str}.")).ok()?;
         let msg = udp_query(bootstrap, &dmarc_name, RecordType::TXT, true, per_timeout)
             .await
@@ -341,6 +382,7 @@ async fn collect_zone_health(
 
     ZoneHealthReport {
         zone_apex: Some(apex_str),
+        apex_ns,
         soa_serials,
         soa_in_sync,
         spf_records: Vec::new(),
@@ -409,6 +451,7 @@ async fn query_resolver_all_types(
     let mut records = Vec::new();
     let mut failed_types = BTreeSet::new();
     let mut dnssec_ad = false;
+    let mut authoritative_aa: Option<bool> = None;
     let mut rcode = String::new();
     let mut first_error: Option<ProbeError> = None;
     let mut succeeded = 0usize;
@@ -423,6 +466,10 @@ async fn query_resolver_all_types(
                 }
                 if msg.authentic_data() {
                     dnssec_ad = true;
+                }
+                if !recursion_desired {
+                    authoritative_aa =
+                        Some(authoritative_aa.unwrap_or(false) || msg.authoritative());
                 }
                 if code_str != "NOERROR" && msg.answers().is_empty() {
                     failed_types.insert(rtype.to_string());
@@ -465,6 +512,18 @@ async fn query_resolver_all_types(
     });
     records.dedup_by(|a, b| a.record_type == b.record_type && a.value == b.value);
 
+    let dnssec_validation_failed = if recursion_desired && rcode.eq_ignore_ascii_case("SERVFAIL") {
+        match udp_query_with_flags(server, qname, RecordType::A, true, true, per_timeout).await {
+            Ok(cd_msg) => {
+                let cd_code = format!("{:?}", cd_msg.response_code()).to_ascii_uppercase();
+                Some(cd_code != "SERVFAIL")
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     let result = ResolverResult {
         name: name.to_string(),
         server_ip: server.ip().to_string(),
@@ -475,6 +534,8 @@ async fn query_resolver_all_types(
             rcode
         },
         dnssec_ad,
+        authoritative_aa,
+        dnssec_validation_failed,
         records,
         error: if succeeded == 0 { first_error } else { None },
     };
@@ -505,6 +566,17 @@ async fn udp_query(
     recursion_desired: bool,
     per_timeout: Duration,
 ) -> Result<Message, ProbeError> {
+    udp_query_with_flags(server, name, rtype, recursion_desired, false, per_timeout).await
+}
+
+async fn udp_query_with_flags(
+    server: SocketAddr,
+    name: &Name,
+    rtype: RecordType,
+    recursion_desired: bool,
+    checking_disabled: bool,
+    per_timeout: Duration,
+) -> Result<Message, ProbeError> {
     let bind_addr = if server.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -521,7 +593,8 @@ async fn udp_query(
     msg.set_id(tx_id)
         .set_message_type(MessageType::Query)
         .set_op_code(OpCode::Query)
-        .set_recursion_desired(recursion_desired);
+        .set_recursion_desired(recursion_desired)
+        .set_checking_disabled(checking_disabled);
     msg.add_query(Query::query(name.clone(), rtype));
 
     let mut edns = Edns::new();
@@ -771,6 +844,8 @@ mod tests {
             duration_us: 100,
             rcode: "NOERROR".to_string(),
             dnssec_ad: false,
+            authoritative_aa: None,
+            dnssec_validation_failed: None,
             records: records
                 .into_iter()
                 .map(|(t, v)| DnsRecord {

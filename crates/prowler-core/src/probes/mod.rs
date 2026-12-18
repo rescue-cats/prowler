@@ -51,6 +51,7 @@ impl FromStr for ProbeKind {
 #[derive(Debug, Clone)]
 pub struct CheckOptions {
     pub timeout: Duration,
+    pub include_system_dns: bool,
     pub include_public_dns: bool,
     pub include_trace: bool,
     pub only_probes: Option<HashSet<ProbeKind>>,
@@ -70,6 +71,7 @@ impl Default for CheckOptions {
     fn default() -> Self {
         Self {
             timeout: Duration::from_millis(5000),
+            include_system_dns: true,
             include_public_dns: true,
             include_trace: false,
             only_probes: None,
@@ -152,6 +154,7 @@ pub async fn run_check(target: &TargetInfo, opts: &CheckOptions) -> DiagnosticRe
     let dns_result = if opts.should_run(target, ProbeKind::Dns) {
         let dns_cfg = DnsProbeConfig {
             timeout: opts.timeout,
+            include_system_dns: opts.include_system_dns,
             include_public_dns: opts.include_public_dns,
             custom_resolvers: opts.custom_dns_resolvers.clone(),
         };

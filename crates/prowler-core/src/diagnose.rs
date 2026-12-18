@@ -39,8 +39,49 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
                 .resolvers
                 .iter()
                 .any(|r| r.error.is_none() && r.rcode.eq_ignore_ascii_case("SERVFAIL"));
+            let dnssec_failed_resolvers: Vec<&str> = dns
+                .resolvers
+                .iter()
+                .filter(|r| r.error.is_none() && r.dnssec_validation_failed == Some(true))
+                .map(|r| r.name.as_str())
+                .collect();
 
-            if nxdomain {
+            let recursive_ok: Vec<_> = dns
+                .resolvers
+                .iter()
+                .filter(|r| !r.name.starts_with("authoritative:") && r.error.is_none())
+                .collect();
+            let recursive_cnames: Vec<&str> = recursive_ok
+                .iter()
+                .flat_map(|r| {
+                    r.records
+                        .iter()
+                        .filter(|rec| rec.record_type == "CNAME")
+                        .map(|rec| rec.value.as_str())
+                })
+                .collect();
+            let recursive_has_ip = recursive_ok.iter().any(|r| {
+                r.records
+                    .iter()
+                    .any(|rec| rec.record_type == "A" || rec.record_type == "AAAA")
+            });
+            let is_dangling_cname = !recursive_cnames.is_empty() && (nxdomain || !recursive_has_ip);
+
+            if is_dangling_cname {
+                let target_cname = recursive_cnames[0].trim_end_matches('.');
+                out.push(DiagnosticFinding {
+                    severity: FindingSeverity::Error,
+                    category: "dns".to_string(),
+                    summary: format!(
+                        "Dangling CNAME: '{}' points to '{}' with no resolving A/AAAA record",
+                        report.target.host, target_cname
+                    ),
+                    hint: Some(
+                        "Remove the stale CNAME or reclaim the target service to prevent subdomain takeover."
+                            .to_string(),
+                    ),
+                });
+            } else if nxdomain {
                 out.push(DiagnosticFinding {
                     severity: FindingSeverity::Error,
                     category: "dns".to_string(),
@@ -53,12 +94,53 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
                             .to_string(),
                     ),
                 });
+            } else if !dnssec_failed_resolvers.is_empty() {
+                out.push(DiagnosticFinding {
+                    severity: FindingSeverity::Error,
+                    category: "dns".to_string(),
+                    summary: format!(
+                        "DNSSEC validation failed on {} (SERVFAIL resolved with CD=1)",
+                        dnssec_failed_resolvers.join(", ")
+                    ),
+                    hint: Some(
+                        "The zone resolved when DNSSEC checking was disabled. Check DS records at the registrar, expired RRSIG signatures, or NSEC/NSEC3 chain issues."
+                            .to_string(),
+                    ),
+                });
             } else if servfail {
                 out.push(DiagnosticFinding {
                     severity: FindingSeverity::Error,
                     category: "dns".to_string(),
                     summary: format!("Resolver returned SERVFAIL for '{}'", report.target.host),
-                    hint: Some("Often caused by broken DNSSEC DS records or unreachable authoritative nameservers.".to_string()),
+                    hint: Some(
+                        "Often caused by broken DNSSEC DS records or unreachable authoritative nameservers."
+                            .to_string(),
+                    ),
+                });
+            }
+
+            let lame_auth: Vec<&str> = dns
+                .resolvers
+                .iter()
+                .filter(|r| {
+                    r.name.starts_with("authoritative:")
+                        && r.error.is_none()
+                        && r.authoritative_aa == Some(false)
+                })
+                .map(|r| r.name.as_str())
+                .collect();
+            if !lame_auth.is_empty() {
+                out.push(DiagnosticFinding {
+                    severity: FindingSeverity::Error,
+                    category: "dns".to_string(),
+                    summary: format!(
+                        "Lame delegation: {} did not set the Authoritative Answer (AA) flag",
+                        lame_auth.join(", ")
+                    ),
+                    hint: Some(
+                        "The delegated nameserver is not configured as authoritative for this zone. Verify NS records at your registrar match your DNS host."
+                            .to_string(),
+                    ),
                 });
             }
 
@@ -73,7 +155,7 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
                 .iter()
                 .any(|r| r.error.is_none() && !r.records.is_empty());
 
-            if !nxdomain && !has_ip && has_other_records {
+            if !nxdomain && !is_dangling_cname && !has_ip && has_other_records {
                 let present_types: Vec<String> = {
                     let mut types: Vec<String> = dns
                         .resolvers
@@ -100,16 +182,43 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
             }
 
             if dns.has_drift {
-                let types: Vec<&str> = dns.drift.iter().map(|d| d.record_type.as_str()).collect();
-                out.push(DiagnosticFinding {
-                    severity: FindingSeverity::Warn,
-                    category: "dns".to_string(),
-                    summary: format!("Cross-resolver DNS drift on {}", types.join(", ")),
-                    hint: Some(
-                        "Expected for GeoDNS/CDN anycast; otherwise indicates propagation lag or split-horizon DNS."
-                            .to_string(),
-                    ),
-                });
+                let ad_true: Vec<&str> = recursive_ok
+                    .iter()
+                    .filter(|r| r.rcode.eq_ignore_ascii_case("NOERROR") && r.dnssec_ad)
+                    .map(|r| r.name.as_str())
+                    .collect();
+                let ad_false: Vec<&str> = recursive_ok
+                    .iter()
+                    .filter(|r| r.rcode.eq_ignore_ascii_case("NOERROR") && !r.dnssec_ad)
+                    .map(|r| r.name.as_str())
+                    .collect();
+                if ad_true.len() >= 2 && !ad_false.is_empty() {
+                    out.push(DiagnosticFinding {
+                        severity: FindingSeverity::Error,
+                        category: "dns".to_string(),
+                        summary: format!(
+                            "Suspected resolver anomaly: {} returned unvalidated (AD=0) diverging records while {} validated DNSSEC (AD=1)",
+                            ad_false.join(", "),
+                            ad_true.join(", ")
+                        ),
+                        hint: Some(
+                            "A single resolver disagreeing without DNSSEC validation can indicate stale/poisoned cache or DNS interception. Compare directly against authoritative NS."
+                                .to_string(),
+                        ),
+                    });
+                } else {
+                    let types: Vec<&str> =
+                        dns.drift.iter().map(|d| d.record_type.as_str()).collect();
+                    out.push(DiagnosticFinding {
+                        severity: FindingSeverity::Warn,
+                        category: "dns".to_string(),
+                        summary: format!("Cross-resolver DNS drift on {}", types.join(", ")),
+                        hint: Some(
+                            "Expected for GeoDNS/CDN anycast; otherwise indicates propagation lag or split-horizon DNS."
+                                .to_string(),
+                        ),
+                    });
+                }
             }
 
             let failed_resolvers: Vec<&str> = dns
@@ -131,6 +240,40 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
             }
 
             if let Some(zh) = &dns.zone_health {
+                let total_ns = zh.soa_serials.len();
+                let failed_ns: Vec<&str> = zh
+                    .soa_serials
+                    .iter()
+                    .filter(|s| s.error.is_some() || s.serial.is_none())
+                    .map(|s| s.nameserver.as_str())
+                    .collect();
+                if total_ns > 0 && !failed_ns.is_empty() {
+                    let all_failed = failed_ns.len() == total_ns;
+                    out.push(DiagnosticFinding {
+                        severity: if all_failed {
+                            FindingSeverity::Error
+                        } else {
+                            FindingSeverity::Warn
+                        },
+                        category: "dns".to_string(),
+                        summary: if all_failed {
+                            format!(
+                                "All authoritative nameservers failed SOA check ({total_ns}/{total_ns} unreachable)"
+                            )
+                        } else {
+                            format!(
+                                "Authoritative nameserver(s) unreachable or missing SOA ({}/{total_ns} failed: {})",
+                                failed_ns.len(),
+                                failed_ns.join(", ")
+                            )
+                        },
+                        hint: Some(
+                            "Check authoritative nameserver availability, firewall rules (UDP/TCP 53), and zone delegation."
+                                .to_string(),
+                        ),
+                    });
+                }
+
                 if !zh.soa_in_sync {
                     let serials: Vec<String> = zh
                         .soa_serials
@@ -528,6 +671,8 @@ mod tests {
                         duration_us: 10_000,
                         rcode: "NOERROR".to_string(),
                         dnssec_ad: false,
+                        authoritative_aa: None,
+                        dnssec_validation_failed: None,
                         records: vec![DnsRecord {
                             record_type: "MX".to_string(),
                             value: "10 mail.example.com.".to_string(),
@@ -556,5 +701,179 @@ mod tests {
         assert!(findings[0].summary.contains("No A/AAAA"));
         assert!(findings[0].hint.is_some());
         let _ = BTreeMap::<String, String>::new();
+    }
+
+    fn base_dns_report(dns: DnsReport) -> DiagnosticReport {
+        DiagnosticReport {
+            schema_version: SCHEMA_VERSION,
+            checked_at: "2026-12-18T12:00:00Z".to_string(),
+            target: TargetInfo {
+                raw: "app.example.com".to_string(),
+                host: "app.example.com".to_string(),
+                port: 443,
+                scheme: "https".to_string(),
+                path: "/".to_string(),
+            },
+            total_duration_us: 100_000,
+            dns: ProbeResult::ok(50_000, dns),
+            transport: ProbeResult::skipped(),
+            tls: ProbeResult::skipped(),
+            http: ProbeResult::skipped(),
+            trace: ProbeResult::skipped(),
+            findings: Vec::new(),
+            assertions: Vec::new(),
+            passed: true,
+        }
+    }
+
+    #[test]
+    fn diagnoses_confirmed_dnssec_validation_failure_via_cd_retry() {
+        let report = base_dns_report(DnsReport {
+            resolvers: vec![ResolverResult {
+                name: "1.1.1.1".to_string(),
+                server_ip: "1.1.1.1".to_string(),
+                duration_us: 10_000,
+                rcode: "SERVFAIL".to_string(),
+                dnssec_ad: false,
+                authoritative_aa: None,
+                dnssec_validation_failed: Some(true),
+                records: Vec::new(),
+                error: None,
+            }],
+            drift: Vec::new(),
+            has_drift: false,
+            zone_health: None,
+        });
+        let findings = derive_findings(&report);
+        assert!(findings.iter().any(|f| {
+            f.severity == FindingSeverity::Error
+                && f.summary.contains("DNSSEC validation failed")
+                && f.summary.contains("CD=1")
+        }));
+    }
+
+    #[test]
+    fn diagnoses_lame_delegation_when_authoritative_aa_is_false() {
+        let report = base_dns_report(DnsReport {
+            resolvers: vec![
+                ResolverResult {
+                    name: "1.1.1.1".to_string(),
+                    server_ip: "1.1.1.1".to_string(),
+                    duration_us: 10_000,
+                    rcode: "NOERROR".to_string(),
+                    dnssec_ad: false,
+                    authoritative_aa: None,
+                    dnssec_validation_failed: None,
+                    records: vec![DnsRecord {
+                        record_type: "A".to_string(),
+                        value: "93.184.216.34".to_string(),
+                        ttl: 300,
+                    }],
+                    error: None,
+                },
+                ResolverResult {
+                    name: "authoritative:ns1.example.com".to_string(),
+                    server_ip: "198.51.100.1".to_string(),
+                    duration_us: 15_000,
+                    rcode: "NOERROR".to_string(),
+                    dnssec_ad: false,
+                    authoritative_aa: Some(false),
+                    dnssec_validation_failed: None,
+                    records: vec![DnsRecord {
+                        record_type: "A".to_string(),
+                        value: "93.184.216.34".to_string(),
+                        ttl: 300,
+                    }],
+                    error: None,
+                },
+            ],
+            drift: Vec::new(),
+            has_drift: false,
+            zone_health: None,
+        });
+        let findings = derive_findings(&report);
+        assert!(findings.iter().any(|f| {
+            f.severity == FindingSeverity::Error && f.summary.contains("Lame delegation")
+        }));
+    }
+
+    #[test]
+    fn diagnoses_dangling_cname_as_takeover_risk() {
+        let report = base_dns_report(DnsReport {
+            resolvers: vec![ResolverResult {
+                name: "1.1.1.1".to_string(),
+                server_ip: "1.1.1.1".to_string(),
+                duration_us: 10_000,
+                rcode: "NXDOMAIN".to_string(),
+                dnssec_ad: false,
+                authoritative_aa: None,
+                dnssec_validation_failed: None,
+                records: vec![DnsRecord {
+                    record_type: "CNAME".to_string(),
+                    value: "old-app.azurewebsites.net.".to_string(),
+                    ttl: 300,
+                }],
+                error: None,
+            }],
+            drift: Vec::new(),
+            has_drift: false,
+            zone_health: None,
+        });
+        let findings = derive_findings(&report);
+        assert!(findings.iter().any(|f| {
+            f.severity == FindingSeverity::Error
+                && f.summary.contains("Dangling CNAME")
+                && f.summary.contains("old-app.azurewebsites.net")
+        }));
+    }
+
+    #[test]
+    fn diagnoses_unreachable_authoritative_nameservers() {
+        use crate::report::{SoaSerialResult, ZoneHealthReport};
+        let report = base_dns_report(DnsReport {
+            resolvers: vec![ResolverResult {
+                name: "1.1.1.1".to_string(),
+                server_ip: "1.1.1.1".to_string(),
+                duration_us: 10_000,
+                rcode: "NOERROR".to_string(),
+                dnssec_ad: false,
+                authoritative_aa: None,
+                dnssec_validation_failed: None,
+                records: vec![DnsRecord {
+                    record_type: "A".to_string(),
+                    value: "93.184.216.34".to_string(),
+                    ttl: 300,
+                }],
+                error: None,
+            }],
+            drift: Vec::new(),
+            has_drift: false,
+            zone_health: Some(ZoneHealthReport {
+                zone_apex: Some("example.com".to_string()),
+                apex_ns: vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()],
+                soa_serials: vec![
+                    SoaSerialResult {
+                        nameserver: "ns1.example.com".to_string(),
+                        server_ip: "198.51.100.1".to_string(),
+                        serial: Some(2026121801),
+                        error: None,
+                    },
+                    SoaSerialResult {
+                        nameserver: "ns2.example.com".to_string(),
+                        server_ip: "198.51.100.2".to_string(),
+                        serial: None,
+                        error: Some("timeout".to_string()),
+                    },
+                ],
+                soa_in_sync: true,
+                spf_records: Vec::new(),
+                dmarc_record: None,
+                dmarc_policy: None,
+            }),
+        });
+        let findings = derive_findings(&report);
+        assert!(findings.iter().any(|f| {
+            f.severity == FindingSeverity::Warn && f.summary.contains("1/2 failed: ns2.example.com")
+        }));
     }
 }
