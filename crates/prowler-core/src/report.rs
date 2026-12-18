@@ -143,6 +143,8 @@ pub struct SoaSerialResult {
     pub server_ip: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serial: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authoritative_aa: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

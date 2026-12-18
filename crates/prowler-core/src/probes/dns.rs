@@ -326,6 +326,7 @@ async fn collect_zone_health(
                         nameserver: ns_name,
                         server_ip: addr.ip().to_string(),
                         serial,
+                        authoritative_aa: Some(msg.authoritative()),
                         error: if serial.is_none() {
                             Some("no SOA record in answer".to_string())
                         } else {
@@ -337,6 +338,7 @@ async fn collect_zone_health(
                     nameserver: ns_name,
                     server_ip: addr.ip().to_string(),
                     serial: None,
+                    authoritative_aa: None,
                     error: Some(err.message),
                 },
             }
@@ -901,12 +903,14 @@ mod tests {
                 nameserver: "ns1".to_string(),
                 server_ip: "1.1.1.1".to_string(),
                 serial: Some(2026121401),
+                authoritative_aa: Some(true),
                 error: None,
             },
             SoaSerialResult {
                 nameserver: "ns2".to_string(),
                 server_ip: "1.1.1.2".to_string(),
                 serial: Some(2026121401),
+                authoritative_aa: Some(true),
                 error: None,
             },
         ]));
@@ -915,12 +919,14 @@ mod tests {
                 nameserver: "ns1".to_string(),
                 server_ip: "1.1.1.1".to_string(),
                 serial: Some(2026121401),
+                authoritative_aa: Some(true),
                 error: None,
             },
             SoaSerialResult {
                 nameserver: "ns2".to_string(),
                 server_ip: "1.1.1.2".to_string(),
                 serial: Some(2026121402),
+                authoritative_aa: Some(true),
                 error: None,
             },
         ]));

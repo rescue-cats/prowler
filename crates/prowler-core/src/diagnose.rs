@@ -119,7 +119,7 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
                 });
             }
 
-            let lame_auth: Vec<&str> = dns
+            let mut lame_auth: Vec<String> = dns
                 .resolvers
                 .iter()
                 .filter(|r| {
@@ -127,8 +127,25 @@ fn diagnose_dns(report: &DiagnosticReport, out: &mut Vec<DiagnosticFinding>) {
                         && r.error.is_none()
                         && r.authoritative_aa == Some(false)
                 })
-                .map(|r| r.name.as_str())
+                .map(|r| {
+                    r.name
+                        .strip_prefix("authoritative:")
+                        .unwrap_or(&r.name)
+                        .to_string()
+                })
                 .collect();
+            if let Some(zh) = &dns.zone_health {
+                for soa in &zh.soa_serials {
+                    if soa.error.is_none()
+                        && soa.authoritative_aa == Some(false)
+                        && !lame_auth
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(&soa.nameserver))
+                    {
+                        lame_auth.push(soa.nameserver.clone());
+                    }
+                }
+            }
             if !lame_auth.is_empty() {
                 out.push(DiagnosticFinding {
                     severity: FindingSeverity::Error,
@@ -856,12 +873,14 @@ mod tests {
                         nameserver: "ns1.example.com".to_string(),
                         server_ip: "198.51.100.1".to_string(),
                         serial: Some(2026121801),
+                        authoritative_aa: Some(true),
                         error: None,
                     },
                     SoaSerialResult {
                         nameserver: "ns2.example.com".to_string(),
                         server_ip: "198.51.100.2".to_string(),
                         serial: None,
+                        authoritative_aa: None,
                         error: Some("timeout".to_string()),
                     },
                 ],
@@ -874,6 +893,59 @@ mod tests {
         let findings = derive_findings(&report);
         assert!(findings.iter().any(|f| {
             f.severity == FindingSeverity::Warn && f.summary.contains("1/2 failed: ns2.example.com")
+        }));
+    }
+
+    #[test]
+    fn diagnoses_lame_secondary_nameserver_from_soa_check() {
+        use crate::report::{SoaSerialResult, ZoneHealthReport};
+        let report = base_dns_report(DnsReport {
+            resolvers: vec![ResolverResult {
+                name: "1.1.1.1".to_string(),
+                server_ip: "1.1.1.1".to_string(),
+                duration_us: 10_000,
+                rcode: "NOERROR".to_string(),
+                dnssec_ad: false,
+                authoritative_aa: None,
+                dnssec_validation_failed: None,
+                records: vec![DnsRecord {
+                    record_type: "A".to_string(),
+                    value: "93.184.216.34".to_string(),
+                    ttl: 300,
+                }],
+                error: None,
+            }],
+            drift: Vec::new(),
+            has_drift: false,
+            zone_health: Some(ZoneHealthReport {
+                zone_apex: Some("example.com".to_string()),
+                apex_ns: vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()],
+                soa_serials: vec![
+                    SoaSerialResult {
+                        nameserver: "ns1.example.com".to_string(),
+                        server_ip: "198.51.100.1".to_string(),
+                        serial: Some(2026121801),
+                        authoritative_aa: Some(true),
+                        error: None,
+                    },
+                    SoaSerialResult {
+                        nameserver: "ns2.example.com".to_string(),
+                        server_ip: "198.51.100.2".to_string(),
+                        serial: Some(2026121801),
+                        authoritative_aa: Some(false),
+                        error: None,
+                    },
+                ],
+                soa_in_sync: true,
+                spf_records: Vec::new(),
+                dmarc_record: None,
+                dmarc_policy: None,
+            }),
+        });
+        let findings = derive_findings(&report);
+        assert!(findings.iter().any(|f| {
+            f.severity == FindingSeverity::Error
+                && f.summary.contains("Lame delegation: ns2.example.com")
         }));
     }
 }
