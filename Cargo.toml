@@ -16,8 +16,8 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
-hickory-proto = "0.24"
-hickory-resolver = "0.24"
+hickory-proto = "0.26"
+hickory-resolver = "0.26"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }

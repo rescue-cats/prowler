@@ -43,16 +43,14 @@ async fn spawn_dns_responder(answer_ip: Ipv4Addr) -> SocketAddr {
             let Ok(req) = Message::from_vec(&buf[..len]) else {
                 continue;
             };
-            let mut resp = Message::new();
-            resp.set_id(req.id())
-                .set_message_type(MessageType::Response)
-                .set_op_code(req.op_code())
-                .set_recursion_desired(req.recursion_desired())
-                .set_recursion_available(true)
-                .set_authentic_data(true)
-                .set_response_code(ResponseCode::NoError);
+            let mut resp =
+                Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+            resp.metadata.recursion_desired = req.metadata.recursion_desired;
+            resp.metadata.recursion_available = true;
+            resp.metadata.authentic_data = true;
+            resp.metadata.response_code = ResponseCode::NoError;
 
-            for query in req.queries() {
+            for query in &req.queries {
                 resp.add_query(query.clone());
                 match query.query_type() {
                     RecordType::A => {
@@ -66,7 +64,7 @@ async fn spawn_dns_responder(answer_ip: Ipv4Addr) -> SocketAddr {
                         resp.add_answer(Record::from_rdata(
                             query.name().clone(),
                             300,
-                            RData::TXT(TXT::new(vec!["v=prowler-test".to_string()])),
+                            RData::TXT(TXT::try_from("v=prowler-test".to_string()).unwrap()),
                         ));
                     }
                     _ => {}
@@ -318,13 +316,11 @@ async fn dns_probe_falls_back_to_tcp_when_udp_response_is_truncated() {
             let Ok(req) = Message::from_vec(&buf[..len]) else {
                 continue;
             };
-            let mut resp = Message::new();
-            resp.set_id(req.id())
-                .set_message_type(MessageType::Response)
-                .set_op_code(req.op_code())
-                .set_truncated(true)
-                .set_response_code(ResponseCode::NoError);
-            for q in req.queries() {
+            let mut resp =
+                Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+            resp.metadata.truncation = true;
+            resp.metadata.response_code = ResponseCode::NoError;
+            for q in &req.queries {
                 resp.add_query(q.clone());
             }
             if let Ok(wire) = resp.to_vec() {
@@ -349,18 +345,16 @@ async fn dns_probe_falls_back_to_tcp_when_udp_response_is_truncated() {
                 let Ok(req) = Message::from_vec(&qbuf) else {
                     return;
                 };
-                let mut resp = Message::new();
-                resp.set_id(req.id())
-                    .set_message_type(MessageType::Response)
-                    .set_op_code(req.op_code())
-                    .set_response_code(ResponseCode::NoError);
-                for q in req.queries() {
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
                     resp.add_query(q.clone());
                     if q.query_type() == RecordType::TXT {
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
                             300,
-                            RData::TXT(TXT::new(vec!["tcp-fallback-ok".to_string()])),
+                            RData::TXT(TXT::try_from("tcp-fallback-ok".to_string()).unwrap()),
                         ));
                     }
                 }
