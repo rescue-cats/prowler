@@ -220,7 +220,10 @@ pub fn extract_primary_ip(dns: &ProbeResult<DnsReport>) -> Option<IpAddr> {
 
 fn system_resolver_addr() -> Option<SocketAddr> {
     let (cfg, _) = read_system_conf().ok()?;
-    cfg.name_servers().first().map(|ns| ns.socket_addr)
+    cfg.name_servers().first().map(|ns| {
+        let port = ns.connections.first().map_or(53, |c| c.port);
+        SocketAddr::new(ns.ip, port)
+    })
 }
 
 fn bootstrap_resolver_addr(include_system_dns: bool) -> Option<SocketAddr> {
@@ -241,10 +244,10 @@ async fn discover_authoritative_zone(
     let (apex, ns_hosts) = loop {
         if let Ok(msg) = udp_query(bootstrap, &current, RecordType::NS, true, per_timeout).await {
             let mut found: Vec<Name> = msg
-                .answers()
+                .answers
                 .iter()
-                .filter_map(|r| match r.data() {
-                    Some(RData::NS(ns)) => Some(ns.0.clone()),
+                .filter_map(|r| match &r.data {
+                    RData::NS(ns) => Some(ns.0.clone()),
                     _ => None,
                 })
                 .collect();
@@ -273,8 +276,8 @@ async fn discover_authoritative_zone(
             let msg = udp_query(bootstrap, &ns_host, RecordType::A, true, per_timeout)
                 .await
                 .ok()?;
-            let ip = msg.answers().iter().find_map(|r| match r.data() {
-                Some(RData::A(a)) => Some(IpAddr::V4(a.0)),
+            let ip = msg.answers.iter().find_map(|r| match &r.data {
+                RData::A(a) => Some(IpAddr::V4(a.0)),
                 _ => None,
             })?;
             Some((
@@ -318,15 +321,15 @@ async fn collect_zone_health(
         soa_handles.push(tokio::spawn(async move {
             match udp_query(addr, &qname, RecordType::SOA, false, per_timeout).await {
                 Ok(msg) => {
-                    let serial = msg.answers().iter().find_map(|r| match r.data() {
-                        Some(RData::SOA(soa)) => Some(soa.serial()),
+                    let serial = msg.answers.iter().find_map(|r| match &r.data {
+                        RData::SOA(soa) => Some(soa.serial),
                         _ => None,
                     });
                     SoaSerialResult {
                         nameserver: ns_name,
                         server_ip: addr.ip().to_string(),
                         serial,
-                        authoritative_aa: Some(msg.authoritative()),
+                        authoritative_aa: Some(msg.metadata.authoritative),
                         error: if serial.is_none() {
                             Some("no SOA record in answer".to_string())
                         } else {
@@ -351,9 +354,10 @@ async fn collect_zone_health(
         let msg = udp_query(bootstrap, &dmarc_name, RecordType::TXT, true, per_timeout)
             .await
             .ok()?;
-        msg.answers().iter().find_map(|r| match r.data() {
-            Some(RData::TXT(txt)) => {
+        msg.answers.iter().find_map(|r| match &r.data {
+            RData::TXT(txt) => {
                 let val = txt
+                    .txt_data
                     .iter()
                     .map(|b| String::from_utf8_lossy(b))
                     .collect::<Vec<_>>()
@@ -462,31 +466,29 @@ async fn query_resolver_all_types(
         match handle.await {
             Ok(Ok(msg)) => {
                 succeeded += 1;
-                let code_str = format!("{:?}", msg.response_code()).to_ascii_uppercase();
+                let code_str = format!("{:?}", msg.metadata.response_code).to_ascii_uppercase();
                 if rcode.is_empty() || code_str != "NOERROR" {
                     rcode = code_str.clone();
                 }
-                if msg.authentic_data() {
+                if msg.metadata.authentic_data {
                     dnssec_ad = true;
                 }
                 if !recursion_desired {
                     authoritative_aa =
-                        Some(authoritative_aa.unwrap_or(false) || msg.authoritative());
+                        Some(authoritative_aa.unwrap_or(false) || msg.metadata.authoritative);
                 }
-                if code_str != "NOERROR" && msg.answers().is_empty() {
+                if code_str != "NOERROR" && msg.answers.is_empty() {
                     failed_types.insert(rtype.to_string());
                 }
-                for ans in msg.answers() {
+                for ans in &msg.answers {
                     if matches!(ans.record_type(), RecordType::RRSIG | RecordType::OPT) {
                         continue;
                     }
-                    if let Some(rdata) = ans.data() {
-                        records.push(DnsRecord {
-                            record_type: ans.record_type().to_string(),
-                            value: format_rdata(rdata),
-                            ttl: ans.ttl(),
-                        });
-                    }
+                    records.push(DnsRecord {
+                        record_type: ans.record_type().to_string(),
+                        value: format_rdata(&ans.data),
+                        ttl: ans.ttl,
+                    });
                 }
             }
             Ok(Err(err)) => {
@@ -517,7 +519,7 @@ async fn query_resolver_all_types(
     let dnssec_validation_failed = if recursion_desired && rcode.eq_ignore_ascii_case("SERVFAIL") {
         match udp_query_with_flags(server, qname, RecordType::A, true, true, per_timeout).await {
             Ok(cd_msg) => {
-                let cd_code = format!("{:?}", cd_msg.response_code()).to_ascii_uppercase();
+                let cd_code = format!("{:?}", cd_msg.metadata.response_code).to_ascii_uppercase();
                 Some(cd_code != "SERVFAIL")
             }
             Err(_) => None,
@@ -590,13 +592,10 @@ async fn udp_query_with_flags(
         message: e.to_string(),
     })?;
 
-    let mut msg = Message::new();
     let tx_id: u16 = (Instant::now().elapsed().subsec_nanos() as u16) ^ u16::from(rtype);
-    msg.set_id(tx_id)
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(recursion_desired)
-        .set_checking_disabled(checking_disabled);
+    let mut msg = Message::new(tx_id, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = recursion_desired;
+    msg.metadata.checking_disabled = checking_disabled;
     msg.add_query(Query::query(name.clone(), rtype));
 
     let mut edns = Edns::new();
@@ -629,7 +628,7 @@ async fn udp_query_with_flags(
             message: e.to_string(),
         })?;
 
-        if resp.truncated() {
+        if resp.metadata.truncation {
             return tcp_query(server, &wire, per_timeout).await;
         }
 
@@ -700,8 +699,9 @@ fn format_rdata(rdata: &RData) -> String {
     match rdata {
         RData::CNAME(v) => v.0.to_ascii(),
         RData::NS(v) => v.0.to_ascii(),
-        RData::MX(mx) => format!("{} {}", mx.preference(), mx.exchange().to_ascii()),
+        RData::MX(mx) => format!("{} {}", mx.preference, mx.exchange.to_ascii()),
         RData::TXT(txt) => txt
+            .txt_data
             .iter()
             .map(|b| String::from_utf8_lossy(b))
             .collect::<Vec<_>>()

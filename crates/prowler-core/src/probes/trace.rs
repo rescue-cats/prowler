@@ -488,7 +488,12 @@ async fn enrich_hops(hops: &mut [TraceHop], enrich_asn_dns: bool, per_timeout: D
     // Parallel PTR + Team Cymru DNS ASN/Org/Country lookups
     let resolver = read_system_conf()
         .ok()
-        .and_then(|(cfg, _)| cfg.name_servers().first().map(|ns| ns.socket_addr))
+        .and_then(|(cfg, _)| {
+            cfg.name_servers().first().map(|ns| {
+                let port = ns.connections.first().map_or(53, |c| c.port);
+                SocketAddr::new(ns.ip, port)
+            })
+        })
         .or_else(|| "1.1.1.1:53".parse::<SocketAddr>().ok());
 
     let mut ptr_map: HashMap<String, String> = HashMap::new();
@@ -569,8 +574,8 @@ async fn enrich_hops(hops: &mut [TraceHop], enrich_asn_dns: bool, per_timeout: D
 async fn lookup_ptr(server: SocketAddr, ip: IpAddr, per_timeout: Duration) -> Option<String> {
     let ptr_name = Name::from_ascii(ip_to_ptr_name(ip)).ok()?;
     let resp = dns_udp_query(server, ptr_name, RecordType::PTR, per_timeout).await?;
-    resp.answers().iter().find_map(|rec| match rec.data() {
-        Some(RData::PTR(name)) => Some(name.0.to_ascii().trim_end_matches('.').to_string()),
+    resp.answers.iter().find_map(|rec| match &rec.data {
+        RData::PTR(name) => Some(name.0.to_ascii().trim_end_matches('.').to_string()),
         _ => None,
     })
 }
@@ -578,9 +583,10 @@ async fn lookup_ptr(server: SocketAddr, ip: IpAddr, per_timeout: Duration) -> Op
 async fn lookup_txt(server: SocketAddr, name_str: &str, per_timeout: Duration) -> Option<String> {
     let qname = Name::from_ascii(name_str).ok()?;
     let resp = dns_udp_query(server, qname, RecordType::TXT, per_timeout).await?;
-    resp.answers().iter().find_map(|rec| match rec.data() {
-        Some(RData::TXT(txt)) => Some(
-            txt.iter()
+    resp.answers.iter().find_map(|rec| match &rec.data {
+        RData::TXT(txt) => Some(
+            txt.txt_data
+                .iter()
                 .map(|b| String::from_utf8_lossy(b))
                 .collect::<Vec<_>>()
                 .join(""),
@@ -602,11 +608,9 @@ async fn dns_udp_query(
     };
     let socket = UdpSocket::bind(bind_addr).await.ok()?;
 
-    let mut msg = Message::new();
-    msg.set_id((Instant::now().elapsed().subsec_nanos() as u16) ^ u16::from(rtype))
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Query)
-        .set_recursion_desired(true);
+    let tx_id = (Instant::now().elapsed().subsec_nanos() as u16) ^ u16::from(rtype);
+    let mut msg = Message::new(tx_id, MessageType::Query, OpCode::Query);
+    msg.metadata.recursion_desired = true;
     msg.add_query(Query::query(qname, rtype));
 
     let wire = msg.to_vec().ok()?;
