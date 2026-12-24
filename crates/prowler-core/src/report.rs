@@ -145,6 +145,8 @@ pub struct SoaSerialResult {
     pub serial: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authoritative_aa: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_us: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

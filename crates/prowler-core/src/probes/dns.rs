@@ -68,6 +68,7 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
 
     let mut targets: Vec<(String, SocketAddr, bool)> = Vec::new();
     let mut auth_zone: Option<DiscoveredZone> = None;
+    let mut secondary_auth_ns: Vec<(String, SocketAddr)> = Vec::new();
 
     if let Some(custom) = &cfg.custom_resolvers {
         for (name, addr) in custom {
@@ -93,6 +94,9 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
         {
             if let Some((auth_name, auth_addr)) = zone.ns_addrs.first() {
                 targets.push((format!("authoritative:{auth_name}"), *auth_addr, false));
+            }
+            if zone.ns_addrs.len() > 1 {
+                secondary_auth_ns = zone.ns_addrs[1..].to_vec();
             }
             auth_zone = Some(zone);
         }
@@ -158,7 +162,34 @@ pub async fn run_dns_probe(host: &str, cfg: &DnsProbeConfig) -> ProbeResult<DnsR
         zh.spf_records = extract_spf_records(&resolvers);
     }
 
-    let drift = compute_resolver_drift_with_failures(&resolvers, &failed_types);
+    let mut drift = compute_resolver_drift_with_failures(&resolvers, &failed_types);
+
+    // Conditional forensic fan-out: only query secondary authoritative NS for full
+    // records when SOA serials diverge, primary NS failed/lame, or drift was detected.
+    if !secondary_auth_ns.is_empty()
+        && should_fanout_authoritative(&resolvers, zone_health.as_ref(), !drift.is_empty())
+    {
+        let mut fanout_handles = Vec::with_capacity(secondary_auth_ns.len());
+        for (ns_name, addr) in secondary_auth_ns {
+            let label = format!("authoritative:{ns_name}");
+            let qname = query_name.clone();
+            let per_timeout = cfg.timeout;
+            fanout_handles.push(tokio::spawn(async move {
+                query_resolver_all_types(&label, addr, &qname, false, per_timeout).await
+            }));
+        }
+        for handle in fanout_handles {
+            if let Ok((res, failed)) = handle.await {
+                resolvers.push(res);
+                failed_types.push(failed);
+            }
+        }
+        if let Some(zh) = &mut zone_health {
+            zh.spf_records = extract_spf_records(&resolvers);
+        }
+        drift = compute_resolver_drift_with_failures(&resolvers, &failed_types);
+    }
+
     let has_drift = !drift.is_empty();
     let any_ok = resolvers.iter().any(|r| r.error.is_none());
     let elapsed_us = started.elapsed().as_micros() as u64;
@@ -319,8 +350,10 @@ async fn collect_zone_health(
         let ns_name = ns_name.clone();
         let addr = *addr;
         soa_handles.push(tokio::spawn(async move {
+            let soa_start = Instant::now();
             match udp_query(addr, &qname, RecordType::SOA, false, per_timeout).await {
                 Ok(msg) => {
+                    let duration_us = soa_start.elapsed().as_micros() as u64;
                     let serial = msg.answers.iter().find_map(|r| match &r.data {
                         RData::SOA(soa) => Some(soa.serial),
                         _ => None,
@@ -330,6 +363,7 @@ async fn collect_zone_health(
                         server_ip: addr.ip().to_string(),
                         serial,
                         authoritative_aa: Some(msg.metadata.authoritative),
+                        duration_us: Some(duration_us),
                         error: if serial.is_none() {
                             Some("no SOA record in answer".to_string())
                         } else {
@@ -342,6 +376,7 @@ async fn collect_zone_health(
                     server_ip: addr.ip().to_string(),
                     serial: None,
                     authoritative_aa: None,
+                    duration_us: Some(soa_start.elapsed().as_micros() as u64),
                     error: Some(err.message),
                 },
             }
@@ -395,6 +430,34 @@ async fn collect_zone_health(
         dmarc_record,
         dmarc_policy,
     }
+}
+
+/// Returns `true` when full record queries should fan out to secondary authoritative
+/// nameservers (forensic mode): SOA serial mismatch, any secondary SOA failure/lame
+/// delegation, primary authoritative NS failure/lame delegation, or resolver drift.
+pub fn should_fanout_authoritative(
+    resolvers: &[ResolverResult],
+    zone_health: Option<&ZoneHealthReport>,
+    has_drift: bool,
+) -> bool {
+    if has_drift {
+        return true;
+    }
+    if let Some(zh) = zone_health
+        && (!zh.soa_in_sync
+            || zh
+                .soa_serials
+                .iter()
+                .any(|s| s.error.is_some() || s.authoritative_aa == Some(false)))
+    {
+        return true;
+    }
+    resolvers.iter().any(|r| {
+        is_authoritative_resolver(r)
+            && (r.error.is_some()
+                || !r.rcode.eq_ignore_ascii_case("NOERROR")
+                || r.authoritative_aa == Some(false))
+    })
 }
 
 pub fn check_soa_in_sync(serials: &[SoaSerialResult]) -> bool {
@@ -904,6 +967,7 @@ mod tests {
                 server_ip: "1.1.1.1".to_string(),
                 serial: Some(2026121401),
                 authoritative_aa: Some(true),
+                duration_us: Some(10_000),
                 error: None,
             },
             SoaSerialResult {
@@ -911,6 +975,7 @@ mod tests {
                 server_ip: "1.1.1.2".to_string(),
                 serial: Some(2026121401),
                 authoritative_aa: Some(true),
+                duration_us: Some(12_000),
                 error: None,
             },
         ]));
@@ -920,6 +985,7 @@ mod tests {
                 server_ip: "1.1.1.1".to_string(),
                 serial: Some(2026121401),
                 authoritative_aa: Some(true),
+                duration_us: Some(10_000),
                 error: None,
             },
             SoaSerialResult {
@@ -927,9 +993,91 @@ mod tests {
                 server_ip: "1.1.1.2".to_string(),
                 serial: Some(2026121402),
                 authoritative_aa: Some(true),
+                duration_us: Some(12_000),
                 error: None,
             },
         ]));
+    }
+
+    #[test]
+    fn conditional_authoritative_fanout_triggers_only_when_degraded() {
+        let healthy_resolvers = vec![
+            resolver_with("1.1.1.1", vec![("A", "93.184.216.34")]),
+            ResolverResult {
+                authoritative_aa: Some(true),
+                ..resolver_with(
+                    "authoritative:ns1.example.com",
+                    vec![("A", "93.184.216.34")],
+                )
+            },
+        ];
+        let healthy_zh = ZoneHealthReport {
+            zone_apex: Some("example.com".to_string()),
+            apex_ns: vec!["ns1.example.com".to_string(), "ns2.example.com".to_string()],
+            soa_serials: vec![
+                SoaSerialResult {
+                    nameserver: "ns1.example.com".to_string(),
+                    server_ip: "198.51.100.1".to_string(),
+                    serial: Some(2026122401),
+                    authoritative_aa: Some(true),
+                    duration_us: Some(10_000),
+                    error: None,
+                },
+                SoaSerialResult {
+                    nameserver: "ns2.example.com".to_string(),
+                    server_ip: "198.51.100.2".to_string(),
+                    serial: Some(2026122401),
+                    authoritative_aa: Some(true),
+                    duration_us: Some(14_000),
+                    error: None,
+                },
+            ],
+            soa_in_sync: true,
+            spf_records: Vec::new(),
+            dmarc_record: None,
+            dmarc_policy: None,
+        };
+
+        // Healthy routine run: no fan-out
+        assert!(!should_fanout_authoritative(
+            &healthy_resolvers,
+            Some(&healthy_zh),
+            false
+        ));
+
+        // Drift detected: fan-out
+        assert!(should_fanout_authoritative(
+            &healthy_resolvers,
+            Some(&healthy_zh),
+            true
+        ));
+
+        // SOA out of sync: fan-out
+        let mut skew_zh = healthy_zh.clone();
+        skew_zh.soa_in_sync = false;
+        assert!(should_fanout_authoritative(
+            &healthy_resolvers,
+            Some(&skew_zh),
+            false
+        ));
+
+        // Secondary NS lame delegation: fan-out
+        let mut lame_zh = healthy_zh.clone();
+        lame_zh.soa_serials[1].authoritative_aa = Some(false);
+        assert!(should_fanout_authoritative(
+            &healthy_resolvers,
+            Some(&lame_zh),
+            false
+        ));
+
+        // Primary NS failure: fan-out (fallback to secondary NS)
+        let mut failed_primary = healthy_resolvers.clone();
+        failed_primary[1].rcode = "SERVFAIL".to_string();
+        assert!(should_fanout_authoritative(
+            &failed_primary,
+            Some(&healthy_zh),
+            false
+        ));
     }
 
     #[test]
