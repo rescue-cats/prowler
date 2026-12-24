@@ -874,6 +874,7 @@ mod tests {
                         server_ip: "198.51.100.1".to_string(),
                         serial: Some(2026121801),
                         authoritative_aa: Some(true),
+                        duration_us: Some(12_000),
                         error: None,
                     },
                     SoaSerialResult {
@@ -881,6 +882,7 @@ mod tests {
                         server_ip: "198.51.100.2".to_string(),
                         serial: None,
                         authoritative_aa: None,
+                        duration_us: Some(500_000),
                         error: Some("timeout".to_string()),
                     },
                 ],
@@ -926,6 +928,7 @@ mod tests {
                         server_ip: "198.51.100.1".to_string(),
                         serial: Some(2026121801),
                         authoritative_aa: Some(true),
+                        duration_us: Some(12_000),
                         error: None,
                     },
                     SoaSerialResult {
@@ -933,6 +936,7 @@ mod tests {
                         server_ip: "198.51.100.2".to_string(),
                         serial: Some(2026121801),
                         authoritative_aa: Some(false),
+                        duration_us: Some(15_000),
                         error: None,
                     },
                 ],
